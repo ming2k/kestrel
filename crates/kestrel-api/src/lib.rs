@@ -19,7 +19,7 @@
 //! through an agent object that one consumer registers. Every mutating call
 //! is authorized through polkit. Errors are named
 //! `com.hihusky.Kestrel.Error.*`, and consumers branch on the name, never
-//! on the message. See `docs/dbus-api.md`.
+//! on the message. See `docs/reference/dbus-api.md`.
 
 mod auth;
 pub mod bus;

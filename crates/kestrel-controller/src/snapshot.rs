@@ -35,6 +35,14 @@ pub struct StationStatusSnapshot {
     pub bssid: Option<MacAddress>,
     pub signal: Option<i16>,
     pub scanning: bool,
+    /// Monotonically increasing count of completed full scans on this device.
+    pub scan_generation: u64,
+    /// Wall time of the last successful full scan (Unix seconds, zero if absent).
+    pub last_scan_time: u64,
+    pub scan_failure: Option<FailureReason>,
+    pub attempt: u32,
+    /// Display hint only. Scheduling uses the machine's monotonic deadline.
+    pub retry_at_ms: u64,
     pub last_failure: Option<FailureReason>,
     /// True after a user disconnect: autoconnect waits for an explicit
     /// connect or a profile change.

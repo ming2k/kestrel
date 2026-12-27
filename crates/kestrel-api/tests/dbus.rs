@@ -183,6 +183,12 @@ async fn profile_lifecycle_and_station_connection() {
     let devices = env.client.devices().await.unwrap();
     assert_eq!(devices.len(), 1);
     let device = &devices[0];
+    assert_eq!(
+        manager.list_devices().await.unwrap(),
+        [zbus::OwnedObjectPath::from(
+            device.inner().path().to_owned()
+        )]
+    );
     assert_eq!(device.interface().await.unwrap(), "wlan0");
     assert_eq!(
         device.capabilities().await.unwrap(),
@@ -223,6 +229,12 @@ async fn profile_lifecycle_and_station_connection() {
         "home"
     );
     assert!(!exported.contains_key("psk"), "secrets are never exported");
+    let snapshots = env.client.profile_snapshots().await.unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].path, path);
+    assert_eq!(snapshots[0].id, profile.id().await.unwrap());
+    assert_eq!(snapshots[0].settings, exported);
+    assert!(snapshots[0].has_secret);
 
     // Autoconnect picks it up; the device object follows.
     eventually("connected", || async {
@@ -299,6 +311,93 @@ async fn profile_lifecycle_and_station_connection() {
         device.state().await.unwrap() == "disabled" && !manager.wireless_enabled().await.unwrap()
     })
     .await;
+    env.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scans_publish_completion_even_for_equal_results_and_failures() {
+    let env = Env::start(Arc::new(AllowAll)).await;
+    let device = env.client.device("wlan0").await.unwrap();
+    assert_eq!(device.scan_generation().await.unwrap(), 0);
+    assert_eq!(device.last_scan_time().await.unwrap(), 0);
+    for generation in 1..=4 {
+        if generation == 3 {
+            env.wlan
+                .fail_next_scan(kestrel_ports::PortError::Timeout("scan".into()));
+        }
+        let target = device.request_scan().await.unwrap();
+        assert_eq!(target, generation);
+        eventually("scan completion", || async {
+            device.scan_generation().await.unwrap() == target
+        })
+        .await;
+        assert!(!device.scanning().await.unwrap());
+        assert!(device.last_scan_time().await.unwrap() > 0);
+        assert_eq!(device.get_scan_results().await.unwrap()[0].0, "home");
+        assert_eq!(device.last_failure().await.unwrap(), "");
+        if generation == 3 {
+            assert_eq!(device.scan_failure().await.unwrap(), "timeout");
+            assert!(device.scan_failure_detail().await.unwrap().contains("scan"));
+        } else {
+            assert_eq!(device.scan_failure().await.unwrap(), "");
+            assert_eq!(device.scan_failure_detail().await.unwrap(), "");
+        }
+    }
+    env.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_deadline_is_visible_and_clears_on_disconnect() {
+    let env = Env::start(Arc::new(AllowAll)).await;
+    let device = env.client.device("wlan0").await.unwrap();
+    let profile = env
+        .client
+        .manager()
+        .await
+        .unwrap()
+        .add_profile(
+            settings(&[
+                ("ssid", Variant::from("test")),
+                ("security", Variant::from("open")),
+                ("autoconnect", Variant::from(false)),
+            ]),
+            secrets(""),
+        )
+        .await
+        .unwrap();
+    env.wlan
+        .fail_next_connect(kestrel_ports::PortError::Timeout("association".into()));
+    device.connect(&profile.as_ref()).await.unwrap();
+    eventually("backoff", || async {
+        device.state().await.unwrap() == "waiting"
+    })
+    .await;
+    assert_eq!(device.attempt().await.unwrap(), 1);
+    let (state, active, code, detail, needs_secrets) = device
+        .get_connection_status(&profile.as_ref())
+        .await
+        .unwrap();
+    assert!(!needs_secrets);
+    assert_eq!(state, "waiting");
+    assert_eq!(active, profile);
+    assert_eq!(code, "timeout");
+    assert!(detail.contains("association"));
+    let deadline = device.retry_at_ms().await.unwrap();
+    assert!(deadline > 0);
+    assert_eq!(device.last_failure().await.unwrap(), "timeout");
+    device.scan().await.unwrap();
+    eventually("scan during retry", || async {
+        device.scan_generation().await.unwrap() > 0
+    })
+    .await;
+    assert_eq!(device.retry_at_ms().await.unwrap(), deadline);
+    device.disconnect().await.unwrap();
+    eventually("cancelled", || async {
+        device.state().await.unwrap() == "idle"
+    })
+    .await;
+    assert_eq!(device.attempt().await.unwrap(), 0);
+    assert_eq!(device.retry_at_ms().await.unwrap(), 0);
     env.stop().await;
 }
 
@@ -962,10 +1061,10 @@ async fn wfd_subelements_limit_and_p2p_group_change_propagation() {
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Member names per interface, from `docs/dbus-api.md`: every backticked
+/// Member names per interface, from `docs/reference/dbus-api.md`: every backticked
 /// name in the first column of each interface's table, without arguments.
 fn documented() -> BTreeMap<String, BTreeSet<String>> {
-    let doc = include_str!("../../../docs/dbus-api.md");
+    let doc = include_str!("../../../docs/reference/dbus-api.md");
     let mut result = BTreeMap::new();
     let mut current: Option<String> = None;
     for line in doc.lines() {
@@ -1095,7 +1194,7 @@ async fn reference_documentation_matches_the_exported_api() {
     for (interface, members) in &actual {
         assert_eq!(
             &documented[interface], members,
-            "{interface}: docs/dbus-api.md is out of date"
+            "{interface}: docs/reference/dbus-api.md is out of date"
         );
     }
     env.stop().await;

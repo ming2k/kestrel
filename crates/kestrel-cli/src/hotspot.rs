@@ -295,7 +295,10 @@ async fn status(client: &Client, device: Option<&str>, json: bool) -> CliResult<
 fn print_hotspot_detail(value: &Value) {
     println!("Device: {}", value["device"].as_str().unwrap_or(""));
     println!("State: {}", value["state"].as_str().unwrap_or(""));
-    println!("SSID: {}", json_str_or_dash(value, "ssid"));
+    println!(
+        "SSID: {}",
+        crate::common::terminal_text(json_str_or_dash(value, "ssid"))
+    );
     println!("Security: {}", json_str_or_dash(value, "security"));
     let freq = match value["frequency"].as_u64().unwrap_or(0) {
         0 => "-".to_owned(),

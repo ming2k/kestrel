@@ -58,5 +58,5 @@ to start the device, so require a real post-wake scan and a fresh peer.
 
 Run the package's isolated control test and the Kestrel namespace suite.
 On systemd upgrades recheck the four unit types and notification order.
-Follow the [hardware gate](../hardware-validation.md#wi-fi-direct-discovery-after-suspend-adr-0014)
+Follow the [hardware gate](../dev/guides/hardware-validation.md#wi-fi-direct-discovery-after-suspend-adr-0014)
 before production rollout.

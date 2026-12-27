@@ -5,6 +5,8 @@
 
 #![allow(clippy::used_underscore_binding)]
 
+mod latency;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -763,5 +765,343 @@ async fn p2p_persistent_groups_via_dbus() {
             .is_empty()
     );
 
+    env.shutdown().await;
+}
+
+fn visible_network(name: &str, security: Security, last: u8, signal: i16) -> Bss {
+    Bss {
+        ssid: Ssid::new(name).expect("ssid"),
+        bssid: MacAddress::from_octets([2, 0, 0, 0, 0, last]),
+        frequency: 2412,
+        signal,
+        security,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_scan_distinguishes_unchanged_empty_unsupported_and_ambiguous_results() {
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    env.wlan.set_visible(Vec::new());
+    for _ in 0..2 {
+        let rows = cli_json(bus, &["scan"], None).await.expect("empty scan");
+        assert_eq!(rows, serde_json::json!([]));
+    }
+    env.wlan.set_visible(vec![
+        visible_network("cafe", Security::Open, 1, -30),
+        visible_network("cafe", Security::Wpa2Psk, 2, -50),
+        visible_network("cafe", Security::Wpa2Psk, 3, -75),
+        visible_network("legacy", Security::Wep, 4, -80),
+    ]);
+    let rows = cli_json(bus, &["scan"], None).await.expect("mixed scan");
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[1]["signal"], -50);
+    let all = cli_json(bus, &["scan", "--all", "--cached"], None)
+        .await
+        .unwrap();
+    assert_eq!(all.as_array().unwrap().len(), 4);
+    let err = cli_json(bus, &["connect", "cafe"], None).await.unwrap_err();
+    assert!(
+        err.contains("--security") && err.contains("wpa-personal") && err.contains("open"),
+        "{err}"
+    );
+    let err = cli_json(bus, &["connect", "legacy"], None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("unsupported") && err.contains("wep"), "{err}");
+    assert!(env.client.profiles().await.unwrap().is_empty());
+    let joined = cli_json(
+        bus,
+        &[
+            "connect",
+            "cafe",
+            "--security",
+            "wpa-personal",
+            "--secret-stdin",
+            "-t",
+            "5",
+        ],
+        Some("secure-network\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(joined["state"], "connected");
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_connect_surfaces_scan_errors_instead_of_suggesting_a_hidden_network() {
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    cli_json(bus, &["off"], None).await.unwrap();
+    let err = cli_json(bus, &["connect", "unknown"], None)
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("WirelessDisabled") && err.contains("kestrel on"),
+        "{err}"
+    );
+    assert!(!err.contains("--hidden"));
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_connect_waits_for_retries_and_can_replace_rejected_credentials() {
+    use kestrel_controller::StationConfig;
+    use kestrel_ports::PortError;
+    use kestrel_testkit::WlanCall;
+
+    let mut env = TestEnv::start_with_config(ControllerConfig {
+        station: StationConfig {
+            retry_base: Duration::from_millis(150),
+            ..StationConfig::default()
+        },
+        ..ControllerConfig::default()
+    })
+    .await;
+    let bus = env.bus.address();
+    env.wlan
+        .set_password(&Ssid::new("home").unwrap(), "correct-pass");
+    cli_json(
+        bus,
+        &[
+            "network",
+            "add",
+            "home",
+            "--security",
+            "wpa-personal",
+            "--secret-stdin",
+            "--no-autoconnect",
+        ],
+        Some("correct-pass\n"),
+    )
+    .await
+    .unwrap();
+    env.wlan
+        .fail_next_connect(PortError::Backend("temporarily unavailable".into()));
+    let join = ["connect", "home", "-t", "5"];
+    let success = cli_json(bus, &join, None).await.unwrap();
+    assert_eq!(success["state"], "connected");
+    assert_eq!(
+        env.wlan
+            .calls()
+            .iter()
+            .filter(|call| matches!(call, WlanCall::Connect { .. }))
+            .count(),
+        2
+    );
+    cli_json(bus, &["disconnect"], None).await.unwrap();
+    let update = ["connect", "home", "--secret-stdin", "-t", "5"];
+    let err = cli_json(bus, &update, Some("wrong-pass\n"))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("auth-failed") && err.contains("--ask-secret"),
+        "{err}"
+    );
+    let err = cli_json(bus, &join, None).await.unwrap_err();
+    assert!(err.contains("--secret-stdin"), "{err}");
+    // The AP may have been updated to match the stored credential.
+    // Re-confirming it should work without a delete/recreate cycle.
+    env.wlan
+        .set_password(&Ssid::new("home").unwrap(), "wrong-pass");
+    let confirmed = cli_json(bus, &update, Some("wrong-pass\n")).await.unwrap();
+    assert_eq!(confirmed["state"], "connected");
+    cli_json(bus, &["disconnect"], None).await.unwrap();
+    env.wlan
+        .set_password(&Ssid::new("home").unwrap(), "correct-pass");
+    let success = cli_json(bus, &update, Some("correct-pass\n"))
+        .await
+        .unwrap();
+    assert_eq!(success["state"], "connected");
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_scan_watch_shows_cached_then_live_results() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    cli_json(bus, &["scan"], None).await.unwrap();
+    env.wlan
+        .set_visible(vec![visible_network("second", Security::Open, 2, -42)]);
+    let mut watcher = tokio::process::Command::new(kestrel_tests::kestrel_bin())
+        .args(["--bus", bus, "scan", "--watch"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(watcher.stdout.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for expected in ["home", "second", "third"] {
+            if expected == "third" {
+                env.wlan
+                    .set_visible(vec![visible_network("third", Security::Open, 3, -40)]);
+                env.client
+                    .device("wlan0")
+                    .await
+                    .unwrap()
+                    .scan()
+                    .await
+                    .unwrap();
+            }
+            loop {
+                let line = lines.next_line().await.unwrap().expect("watch output");
+                if !line.contains("SSID") {
+                    assert!(line.contains(expected), "{line}");
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("watch must react to another client's scan immediately");
+    watcher.kill().await.unwrap();
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_connect_timeout_is_distinct_from_failure_and_only_stops_waiting() {
+    let mut env = TestEnv::start_memory().await;
+    env.wlan.set_auto_associate(false);
+    let output = tokio::process::Command::new(kestrel_tests::kestrel_bin())
+        .args([
+            "--bus",
+            env.bus.address(),
+            "--json",
+            "connect",
+            "lab",
+            "--security",
+            "open",
+            "-t",
+            "1",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("joining the access point") && error.contains("kestrel status wlan0"),
+        "{error}"
+    );
+    assert_eq!(
+        env.client
+            .device("wlan0")
+            .await
+            .unwrap()
+            .state()
+            .await
+            .unwrap(),
+        "associating"
+    );
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_scan_timeout_does_not_return_stale_results_as_success() {
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    let initial = cli_json(bus, &["scan"], None).await.unwrap();
+    env.wlan
+        .fail_next_scan(kestrel_ports::PortError::Timeout("scan".into()));
+    let output = tokio::process::Command::new(kestrel_tests::kestrel_bin())
+        .args(["--bus", bus, "--json", "scan"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("timeout") && error.contains("--cached"),
+        "{error}"
+    );
+    let cached = cli_json(bus, &["scan", "--cached"], None).await.unwrap();
+    assert_eq!(cached, initial);
+    let fresh = cli_json(bus, &["scan"], None).await.unwrap();
+    assert_eq!(fresh, initial);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_switch_to_another_profile_can_be_interrupted_during_association() {
+    use std::process::Stdio;
+
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    cli_json(
+        bus,
+        &["connect", "home", "--secret-stdin", "-t", "5"],
+        Some("first-pass\n"),
+    )
+    .await
+    .unwrap();
+    env.wlan.set_auto_associate(false);
+    let device = env.client.device("wlan0").await.unwrap();
+    let child = tokio::process::Command::new(kestrel_tests::kestrel_bin())
+        .args([
+            "--bus",
+            bus,
+            "--json",
+            "connect",
+            "guest",
+            "--security",
+            "open",
+            "-t",
+            "10",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    wait_until("switching to guest", Duration::from_secs(5), || async {
+        device.state().await.is_ok_and(|s| s == "associating")
+            && device.ssid().await.is_ok_and(|s| s == "guest")
+    })
+    .await;
+    let pid = child.id().unwrap().to_string();
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = tokio::time::timeout(Duration::from_secs(3), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    assert_eq!(device.state().await.unwrap(), "associating");
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_preserves_raw_ssids_in_json_and_escapes_them_on_the_terminal() {
+    let mut env = TestEnv::start_memory().await;
+    let bus = env.bus.address();
+    let ssid = "家里\n\u{1b}[2J";
+    env.wlan
+        .set_visible(vec![visible_network(ssid, Security::Open, 1, -51)]);
+    let scan = cli_json(bus, &["scan"], None).await.unwrap();
+    assert_eq!(scan[0]["ssid"], ssid);
+    let table = cli_text(bus, &["scan", "--cached"], None).await.unwrap();
+    assert_eq!(table.lines().count(), 2);
+    assert!(table.contains(r"家里\n\u{1b}[2J"), "{table:?}");
+    // The profile label cannot contain controls. The SSID itself can.
+    let joined = cli_text(bus, &["connect", ssid, "--name", "home", "-t", "5"], None)
+        .await
+        .unwrap();
+    assert_eq!(joined.lines().count(), 1);
+    assert!(joined.contains(r"家里\n\u{1b}[2J"), "{joined:?}");
+    let state = cli_json(bus, &["status", "wlan0"], None).await.unwrap();
+    assert_eq!(state["ssid"], ssid);
     env.shutdown().await;
 }

@@ -1,6 +1,6 @@
 # Architecture Decision Records
 
-Each record captures one architectural decision, its context, and its consequences. Superseded designs and historical transition notes are not kept in the tree; the ADRs and [ARCHITECTURE.md](../../ARCHITECTURE.md) describe the system as built.
+Each record captures one architectural decision, its context, and its consequences. Follow [governance](../governance.md) for review and amendments. [ARCHITECTURE.md](../../ARCHITECTURE.md) describes the current system.
 
 | ADR | Title | Status |
 |---|---|---|
@@ -21,3 +21,5 @@ Each record captures one architectural decision, its context, and its consequenc
 | [0015](0015-radio-lifecycle-and-retries.md) | Resource lifetimes, replay and recovery | Accepted |
 | [0016](0016-wireless-provider.md) | One production wireless provider | Accepted |
 | [0017](0017-supplicant-sleep-notifications.md) | Native supplicant sleep notifications | Accepted |
+| [0018](0018-station-discovery-and-progress.md) | Station discovery, retries and client feedback | Draft |
+| [0019](0019-station-io.md) | Bound I/O for station status and address configuration | Draft |

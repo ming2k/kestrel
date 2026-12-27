@@ -62,4 +62,4 @@ portion of this decision.
 
 Kestrel keeps its D-Bus-only privilege boundary. A successful search
 can still find zero peers. An empty list alone never triggers a reset.
-Verify recovery through [actual scan events and peer discovery](../hardware-validation.md#wi-fi-direct-discovery-after-suspend-adr-0014).
+Verify recovery through [actual scan events and peer discovery](../dev/guides/hardware-validation.md#wi-fi-direct-discovery-after-suspend-adr-0014).

@@ -26,6 +26,7 @@
 mod monitor;
 mod network;
 mod p2p;
+mod scan;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -39,7 +40,8 @@ use kestrel_model::{Bss, InterfaceName, MacAddress, ProfileSecurity, Ssid};
 use kestrel_ports::ap::{ApEvent, ApProvider, ApStartRequest};
 use kestrel_ports::p2p::{P2pEvent, P2pProvider};
 use kestrel_ports::wlan::{
-    Capabilities, ConnectRequest, LinkStatus, WlanDevice, WlanEvent, WlanProvider,
+    AssociationId, Capabilities, ConnectRequest, LinkStatus, ScanId, WlanDevice, WlanEvent,
+    WlanProvider,
 };
 use kestrel_ports::{EventBus, PortError, PortResult, Subscription};
 use zbus::proxy::CacheProperties;
@@ -101,7 +103,12 @@ pub(crate) struct IfaceCaps {
 
 #[derive(Debug, Default)]
 pub(crate) struct State {
+    #[cfg(feature = "testkit")]
+    resume_signals: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) interfaces: HashMap<OwnedObjectPath, Iface>,
+    scans: HashMap<OwnedObjectPath, scan::ScanOrder<zbus::message::Sequence>>,
+    // Signals queued before the response to AddNetwork belong to a previous attempt.
+    associations: HashMap<OwnedObjectPath, (zbus::message::Sequence, AssociationId)>,
     pub(crate) links: BTreeMap<InterfaceName, LinkStatus>,
     pub(crate) macs: HashMap<InterfaceName, MacAddress>,
     pub(crate) peers: HashMap<OwnedObjectPath, P2pPeerState>,
@@ -477,6 +484,8 @@ impl WpaSupplicant {
         let (removed, stopped_ap) = {
             let mut state = self.lock();
             let removed = state.interfaces.remove(path);
+            state.scans.remove(path);
+            state.associations.remove(path);
             state.known_groups.remove(path);
             let mut stopped_ap = None;
             if let Some(iface) = &removed {
@@ -579,7 +588,7 @@ impl WpaSupplicant {
             "completed" => {
                 let current: OwnedObjectPath =
                     proxy.get_property("CurrentBSS").await.map_err(dbus_error)?;
-                match self.read_bss(&current).await {
+                match self.read_bss(&current, None).await {
                     Some(bss) => LinkStatus::Connected {
                         ssid: bss.ssid,
                         bssid: Some(bss.bssid),
@@ -593,15 +602,32 @@ impl WpaSupplicant {
     }
 
     /// Publishes a link change (or AP state transition) for a station.
-    pub(crate) async fn refresh_link(&self, path: &OwnedObjectPath) {
-        let ifname = match self.lock().interfaces.get(path) {
-            Some(Iface {
+    pub(crate) async fn refresh_link(
+        &self,
+        path: &OwnedObjectPath,
+        position: Option<zbus::message::Sequence>,
+    ) {
+        let (ifname, ap_state, association) = {
+            let state = self.lock();
+            let Some(Iface {
                 ifname,
                 role: Role::Station,
-            }) => ifname.clone(),
-            _ => return,
+            }) = state.interfaces.get(path)
+            else {
+                return;
+            };
+            let association = state.associations.get(path).copied();
+            if let (Some(position), Some((after, _))) = (position, association)
+                && position <= after
+            {
+                return;
+            }
+            (
+                ifname.clone(),
+                state.ap_active.get(ifname).copied(),
+                association,
+            )
         };
-        let ap_state = self.lock().ap_active.get(&ifname).copied();
         if let Some((id, ap_state)) = ap_state {
             let Ok(proxy) = self.proxy(path.as_str(), INTERFACE).await else {
                 return;
@@ -642,7 +668,8 @@ impl WpaSupplicant {
             if state
                 .interfaces
                 .get(path)
-                .is_none_or(|iface| iface.ifname != ifname)
+                .is_none_or(|iface| iface.ifname != ifname || iface.role != Role::Station)
+                || state.associations.get(path).copied() != association
                 || state.ap_active.contains_key(&ifname)
                 || state.links.get(&ifname) == Some(&status)
             {
@@ -655,12 +682,17 @@ impl WpaSupplicant {
         if changed {
             self.inner.events.publish(&WlanEvent::Link {
                 device: ifname,
+                id: association.map(|(_, id)| id),
                 status,
             });
         }
     }
 
-    pub(crate) async fn read_bss(&self, path: &OwnedObjectPath) -> Option<Bss> {
+    async fn read_bss(
+        &self,
+        path: &OwnedObjectPath,
+        scan: Option<scan::ScanRequest>,
+    ) -> Option<Bss> {
         if path.as_str() == "/" {
             return None;
         }
@@ -682,6 +714,14 @@ impl WpaSupplicant {
             .get("Frequency")
             .and_then(|v| u16::try_from(v.clone()).ok())
             .unwrap_or(0);
+        if let Some(scan) = scan {
+            let age = props
+                .get("Age")
+                .and_then(|value| u32::try_from(value.clone()).ok());
+            if !scan.accepts(u32::from(frequency), age) {
+                return None;
+            }
+        }
         let signal = props
             .get("Signal")
             .and_then(|v| i16::try_from(v.clone()).ok())
@@ -705,22 +745,6 @@ impl WpaSupplicant {
             signal,
             security: classify(privacy, &key_mgmt(&wpa), &key_mgmt(&rsn)),
         })
-    }
-
-    /// Reads the current scan results of a station.
-    pub(crate) async fn scan_results(&self, path: &OwnedObjectPath) -> PortResult<Vec<Bss>> {
-        use futures_util::StreamExt;
-
-        let proxy = self.proxy(path.as_str(), INTERFACE).await?;
-        let paths: Vec<OwnedObjectPath> = proxy.get_property("BSSs").await.map_err(dbus_error)?;
-        let mut results: Vec<Bss> = futures_util::stream::iter(paths)
-            .map(|bss| async move { self.read_bss(&bss).await })
-            .buffer_unordered(16)
-            .filter_map(|item| async move { item })
-            .collect()
-            .await;
-        results.sort_by(|a, b| b.signal.cmp(&a.signal).then_with(|| a.ssid.cmp(&b.ssid)));
-        Ok(results)
     }
 
     async fn upload_blobs(
@@ -774,6 +798,7 @@ impl WpaSupplicant {
     /// Removes every network block on an interface that Kestrel added, plus
     /// any Kestrel-owned 802.1X blobs.
     async fn remove_owned_networks(&self, path: &OwnedObjectPath) -> PortResult<()> {
+        self.lock().associations.remove(path);
         let proxy = self.proxy(path.as_str(), INTERFACE).await?;
         let networks: Vec<OwnedObjectPath> =
             proxy.get_property("Networks").await.map_err(dbus_error)?;
@@ -826,21 +851,13 @@ impl WlanProvider for WpaSupplicant {
         Ok(devices)
     }
 
-    async fn start_scan(&self, device: &InterfaceName) -> PortResult<()> {
-        let path = self.station_path(device)?;
-        let proxy = self.proxy(path.as_str(), INTERFACE).await?;
-        let args: HashMap<&str, Value<'_>> = HashMap::from([("Type", Value::from("active"))]);
-        match proxy.call_method("Scan", &(args,)).await {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                let scanning: bool = proxy.get_property("Scanning").await.unwrap_or(false);
-                if scanning {
-                    Ok(())
-                } else {
-                    Err(dbus_error(error))
-                }
-            }
-        }
+    async fn start_scan(
+        &self,
+        device: &InterfaceName,
+        id: ScanId,
+        frequency: Option<u32>,
+    ) -> PortResult<()> {
+        self.request_scan(device, id, frequency).await
     }
 
     async fn connect(&self, device: &InterfaceName, request: ConnectRequest) -> PortResult<()> {
@@ -879,15 +896,26 @@ impl WlanProvider for WpaSupplicant {
             }
         };
         let network: OwnedObjectPath = reply.body().deserialize().map_err(dbus_error)?;
+        // A fast authentication failure can precede the SelectNetwork
+        // reply. Register the new owner before issuing that call, even if
+        // the same BSSID and SSID are being retried with a new credential.
+        {
+            let mut state = self.lock();
+            state
+                .associations
+                .insert(path.clone(), (reply.recv_position(), request.id));
+            state.links.remove(device);
+        }
         if let Err(error) = proxy
             .call_method("SelectNetwork", &(network.clone(),))
             .await
         {
+            self.lock().associations.remove(&path);
             let _ = proxy.call_method("RemoveNetwork", &(network,)).await;
             self.remove_owned_blobs(&proxy).await;
             return Err(dbus_error(error));
         }
-        self.refresh_link(&path).await;
+        self.refresh_link(&path, None).await;
         Ok(())
     }
 
@@ -895,6 +923,7 @@ impl WlanProvider for WpaSupplicant {
         let Ok(path) = self.station_path(device) else {
             return Ok(());
         };
+        self.lock().associations.remove(&path);
         let proxy = self.proxy(path.as_str(), INTERFACE).await?;
         match proxy.call_method("Disconnect", &()).await {
             Ok(_) => {}
@@ -989,7 +1018,7 @@ impl ApProvider for WpaSupplicant {
         // before PropertiesChanged was processed, refresh once. While still
         // `ApState::Starting`, an initial `"disconnected"`/`"inactive"` state
         // is ignored so async AP bring-up is not prematurely aborted.
-        self.refresh_link(&path).await;
+        self.refresh_link(&path, None).await;
         Ok(())
     }
 

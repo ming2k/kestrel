@@ -113,7 +113,25 @@ impl fmt::Debug for StationControl {
 }
 
 impl StationControl {
+    /// Reads the outcome of a specific join without copying scan results.
+    pub async fn connection_status(
+        &self,
+        device: &InterfaceName,
+        profile: ProfileId,
+    ) -> Result<crate::ConnectionStatus, ControllerError> {
+        let device = device.clone();
+        call(&self.tx, |reply| {
+            Request::ConnectionStatus(device, profile, reply)
+        })
+        .await
+    }
+
     pub async fn scan(&self, device: &InterfaceName) -> Result<(), ControllerError> {
+        self.request_scan(device).await.map(drop)
+    }
+
+    /// Atomically starts or joins a full scan and returns its completion generation.
+    pub async fn request_scan(&self, device: &InterfaceName) -> Result<u64, ControllerError> {
         let device = device.clone();
         call(&self.tx, |reply| Request::Scan(device, reply)).await
     }

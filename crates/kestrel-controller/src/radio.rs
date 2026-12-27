@@ -4,35 +4,6 @@
 //! mutual exclusion, routes southbound and catalog events, and runs the
 //! startup/shutdown ownership sweep.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-
-use kestrel_catalog::{Catalog, CatalogEvent};
-use kestrel_machines::TimerToken;
-use kestrel_machines::hotspot::{
-    Hotspot, HotspotCommand, HotspotCommandKind, HotspotHeld, HotspotInput, HotspotTimer,
-};
-use kestrel_machines::p2p::{P2pSession, SessionCommand, SessionInput, SessionState, SessionTimer};
-use kestrel_machines::station::{
-    Held, Station, StationCommand, StationCommandKind, StationInput, StationState, StationTimer,
-    policy,
-};
-use kestrel_model::{
-    FailureReason, GoIntent, HotspotConfig as ModelHotspotConfig, InterfaceName, Ipv4Net,
-    MacAddress, OnlineState, P2pGroupId, P2pPeer, P2pRole, ProfileId, Secret, SessionId, Ssid,
-    WpsMethod, WpsPin,
-};
-use kestrel_ports::Subscription;
-use kestrel_ports::agent::{Agent, PeerRequest, PinDisplay, SecretRequest};
-use kestrel_ports::ap::{ApEvent, ApId, ApProvider};
-use kestrel_ports::l3::{L3Event, L3Provider, L3Status};
-use kestrel_ports::p2p::{DiscoveryId, P2pDeviceConfig, P2pEvent, P2pProvider, RequestedMethod};
-use kestrel_ports::store::StateStore;
-use kestrel_ports::wlan::{LinkStatus, WlanDevice, WlanEvent, WlanProvider};
-use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio::task::JoinHandle;
-
 use crate::config::ControllerConfig;
 use crate::control::ControllerHandle;
 use crate::error::ControllerError;
@@ -40,14 +11,40 @@ use crate::executor::Executor;
 use crate::hotspot::{self, HotspotExecContext, HotspotJob};
 use crate::l3;
 use crate::p2p::{self, SessionExecContext, SessionJob};
-use crate::snapshot::{
-    ControllerEvent, DeviceSnapshot, HotspotStatusSnapshot, RadioSnapshot, ScanEntry,
-    SessionSnapshot, StationStatusSnapshot,
-};
+use crate::snapshot::{ControllerEvent, DeviceSnapshot, RadioSnapshot, SessionSnapshot};
 use crate::station::{self, MarkConnectedJob, StationExecContext, StationJob};
 use crate::subnet::SubnetAllocator;
+use kestrel_catalog::{Catalog, CatalogEvent};
+use kestrel_machines::TimerToken;
+use kestrel_machines::hotspot::{
+    Hotspot, HotspotCommandKind, HotspotHeld, HotspotInput, HotspotTimer,
+};
+use kestrel_machines::p2p::{P2pSession, SessionInput, SessionTimer};
+use kestrel_machines::station::{
+    Held, Station, StationCommandKind, StationInput, StationState, StationTimer,
+};
+use kestrel_model::{
+    FailureReason, GoIntent, HotspotConfig as ModelHotspotConfig, InterfaceName, Ipv4Net,
+    MacAddress, OnlineState, P2pGroupId, P2pPeer, ProfileId, Secret, SessionId, WpsMethod, WpsPin,
+};
+use kestrel_ports::Subscription;
+use kestrel_ports::agent::Agent;
+use kestrel_ports::ap::{ApEvent, ApId, ApProvider};
+use kestrel_ports::l3::{L3Event, L3Provider, L3Status};
+use kestrel_ports::p2p::{P2pDeviceConfig, P2pEvent, P2pProvider};
+use kestrel_ports::store::StateStore;
+use kestrel_ports::wlan::{AssociationId, ScanId, WlanDevice, WlanEvent, WlanProvider};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::JoinHandle;
 
+mod devices;
 mod discovery;
+mod progress;
+mod requests;
+mod sessions;
 use discovery::{Command as DiscoveryCommand, Discovery};
 
 type Reply<T> = oneshot::Sender<Result<T, ControllerError>>;
@@ -55,7 +52,8 @@ type Reply<T> = oneshot::Sender<Result<T, ControllerError>>;
 pub(crate) enum Request {
     Devices(oneshot::Sender<Vec<DeviceSnapshot>>),
     Device(InterfaceName, oneshot::Sender<Option<DeviceSnapshot>>),
-    Scan(InterfaceName, Reply<()>),
+    ConnectionStatus(InterfaceName, ProfileId, Reply<crate::ConnectionStatus>),
+    Scan(InterfaceName, Reply<u64>),
     Connect(InterfaceName, ProfileId, Reply<()>),
     Disconnect(InterfaceName, Reply<()>),
     SetAutoconnect(InterfaceName, bool, Reply<()>),
@@ -324,6 +322,7 @@ impl Controller {
             next_session: 1,
             next_find: 1,
             next_ap: 1,
+            next_operation: 1,
             wireless_enabled,
             hardware_enabled,
             suspended: false,
@@ -438,9 +437,17 @@ async fn run_session_job(ctx: SessionExecContext, job: SessionJob) {
     p2p::execute_job(&ctx, job).await;
 }
 
+struct ActiveScan {
+    id: ScanId,
+    started: std::time::Instant,
+    frequency: Option<u32>,
+    scope: Arc<()>,
+}
+
 struct Device {
     info: WlanDevice,
     station: Station,
+    progress: progress::StationProgress,
     hotspot: Hotspot,
     hotspot_secret: Option<Secret>,
     hotspot_gateway: Option<Ipv4Net>,
@@ -450,8 +457,9 @@ struct Device {
     // Only the coordinator owns strong references. Dropping a scope makes
     // outstanding results harmless, including after same-name hotplug.
     lifetime: Arc<()>,
-    scan: Arc<()>,
+    scan: Option<ActiveScan>,
     association: Arc<()>,
+    association_id: Option<AssociationId>,
     ap_id: Option<ApId>,
     authorization: Arc<()>,
     peers: BTreeMap<MacAddress, P2pPeer>,
@@ -485,6 +493,7 @@ struct RadioCoordinator {
     next_session: u64,
     next_find: u64,
     next_ap: u64,
+    next_operation: u64,
     wireless_enabled: bool,
     hardware_enabled: bool,
     suspended: bool,
@@ -564,6 +573,15 @@ impl RadioCoordinator {
                         return;
                     }
                     Some(message) => {
+                        // Updates are acknowledged by the catalog on a different
+                        // channel. A later join or live read must see the secret
+                        // notifications already queued by that write.
+                        if let Msg::Request(request) = &message
+                            && matches!(request.as_ref(), Request::Connect(..) | Request::ConnectionStatus(..))
+                            && let Some(events) = catalog_events.as_mut()
+                        {
+                            self.drain_pending_catalog(events);
+                        }
                         if let Msg::Request(request) = &message
                             && matches!(request.as_ref(),
                                 Request::SetSuspended(false, _)
@@ -590,6 +608,18 @@ impl RadioCoordinator {
                     Err(broadcast::error::RecvError::Lagged(_)) => self.sync_profiles_if_stale(),
                     Err(broadcast::error::RecvError::Closed) => {}
                 }
+            }
+        }
+    }
+
+    fn drain_pending_catalog(&mut self, events: &mut broadcast::Receiver<CatalogEvent>) {
+        use broadcast::error::TryRecvError;
+        // Snapshot the backlog so concurrent edits cannot starve the radio.
+        for _ in 0..events.len() {
+            match events.try_recv() {
+                Ok(event) => self.on_catalog(&event),
+                Err(TryRecvError::Lagged(_)) => self.sync_profiles_if_stale(),
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
             }
         }
     }
@@ -638,671 +668,7 @@ impl RadioCoordinator {
         self.config.default_device.clone()
     }
 
-    fn device_snapshot(&self, device: &Device) -> DeviceSnapshot {
-        let profiles = self.catalog.profiles();
-        let station = device.station.snapshot();
-        let hs = device.hotspot.snapshot();
-        let active_profile = station
-            .state
-            .profile()
-            .and_then(|id| profiles.iter().find(|profile| profile.id == id));
-        let ssid = active_profile.map(|profile| profile.ssid.clone());
-        let current_bss = device.station.connected_bss();
-        let frequency = current_bss.map(|bss| bss.frequency).filter(|&f| f > 0);
-        let security = if matches!(station.state, StationState::Connected { .. }) {
-            current_bss
-                .map(|bss| bss.security.as_str().to_owned())
-                .or_else(|| active_profile.map(|p| p.security.as_str().to_owned()))
-        } else {
-            None
-        };
-        let bssid = match &station.state {
-            StationState::Connected { bssid, .. } => *bssid,
-            _ => None,
-        };
-        let signal = bssid.and_then(|bssid| {
-            station
-                .visible
-                .iter()
-                .find(|bss| bss.bssid == bssid)
-                .map(|bss| bss.signal)
-        });
-        let scan_results = station
-            .visible
-            .iter()
-            .map(|bss| ScanEntry {
-                bss: bss.clone(),
-                profile: policy::matching_profile(profiles.iter(), bss),
-            })
-            .collect();
-        let station = StationStatusSnapshot {
-            state: station.state.as_str(),
-            active_profile: station.state.profile(),
-            bssid,
-            signal,
-            scanning: station.scanning,
-            last_failure: station.last_failure,
-            autoconnect_held: station.autoconnect_held,
-            needs_secrets: station.needs_secrets,
-        };
-        let hotspot_active = hs.state.is_active_or_starting();
-        let hotspot = HotspotStatusSnapshot {
-            state: hs.state.as_str(),
-            ssid: hs.config.as_ref().map(|c| c.ssid.clone()),
-            security: hs.config.as_ref().map(|c| c.security),
-            frequency: hs.frequency,
-            gateway: if hotspot_active {
-                device.hotspot_gateway
-            } else {
-                None
-            },
-            leases: if hotspot_active {
-                device.l3.leases.clone()
-            } else {
-                Vec::new()
-            },
-            clients: hs.clients,
-            failure: hs.last_failure,
-        };
-        DeviceSnapshot {
-            name: device.info.name.clone(),
-            address: device.info.address,
-            capabilities: device.info.capabilities,
-            supported_security: device.info.supported_security.clone(),
-            station,
-            hotspot,
-            p2p_finding: device.discovery.finding(),
-            ssid,
-            frequency,
-            security,
-            scan_results,
-            l3: device.l3.clone(),
-        }
-    }
-
-    fn session_snapshot(id: SessionId, session: &Session) -> SessionSnapshot {
-        let state = session.machine.state();
-        SessionSnapshot {
-            id,
-            device: session.device.clone(),
-            peer: session.machine.peer(),
-            incoming: session.incoming,
-            autonomous: session.machine.is_autonomous(),
-            state: state.as_str(),
-            role: state.role(),
-            group_interface: state.group_interface().cloned(),
-            peer_ip: match state {
-                SessionState::Ready { peer_ip, .. } => *peer_ip,
-                _ => None,
-            },
-            failure: match state {
-                SessionState::Closed { reason } => reason.clone(),
-                _ => None,
-            },
-        }
-    }
-
-    // ----- devices, stations, and hotspots ------------------------------
-
-    fn device_added(&mut self, info: WlanDevice) {
-        if self.devices.contains_key(&info.name) {
-            return;
-        }
-        let name = info.name.clone();
-        tracing::info!(device = %name, capabilities = ?info.capabilities, "wireless device added");
-        let exec = Executor::spawn(self.device_ctx.clone(), run_device_job);
-        if info.capabilities.p2p
-            && let Some(p2p) = self.p2p.clone()
-        {
-            let config = P2pDeviceConfig {
-                device_name: self.config.p2p_device_name.clone(),
-                wfd_subelements: None,
-            };
-            exec.submit(DeviceJob::ConfigureP2p {
-                p2p,
-                device: name.clone(),
-                config,
-                reply: None,
-            });
-        }
-        self.devices.insert(
-            name.clone(),
-            Device {
-                info,
-                station: Station::new(self.config.station.clone()),
-                hotspot: Hotspot::new(self.config.hotspot.clone()),
-                hotspot_secret: None,
-                hotspot_gateway: None,
-                exec,
-                sessions: Executor::spawn(self.session_ctx.clone(), run_session_job),
-                lifetime: Arc::default(),
-                scan: Arc::default(),
-                association: Arc::default(),
-                ap_id: None,
-                authorization: Arc::default(),
-                peers: BTreeMap::new(),
-                discovery: Discovery::default(),
-                session: None,
-                l3: L3Status::pending(),
-            },
-        );
-        self.station_input(
-            &name,
-            StationInput::ProfilesChanged(self.catalog.profiles()),
-        );
-        self.station_input(&name, StationInput::SetSuspended(self.radio_blocked()));
-        self.station_input(&name, StationInput::SetEnabled(self.wireless_enabled));
-        if let Some(device) = self.devices.get(&name) {
-            self.emit(ControllerEvent::DeviceAdded(self.device_snapshot(device)));
-        }
-    }
-
-    fn push_retired(&mut self, handle: JoinHandle<()>) {
-        self.retired.retain(|h| !h.is_finished());
-        self.retired.push(handle);
-    }
-
-    fn device_removed(&mut self, name: &InterfaceName) {
-        if !self.devices.contains_key(name) {
-            return;
-        }
-        tracing::info!(device = %name, "wireless device removed");
-        if let Some(id) = self.devices.get(name).and_then(|d| d.session) {
-            self.session_input(id, SessionInput::DeviceUnavailable);
-        }
-        self.hotspot_input(name, HotspotInput::DeviceUnavailable);
-        self.station_input(name, StationInput::SetEnabled(false));
-        if let Some(mut device) = self.devices.remove(name) {
-            let _ = device
-                .discovery
-                .clear(&Err(ControllerError::NoSuchDevice(name.to_string())));
-            self.push_retired(device.exec.retire());
-            self.push_retired(device.sessions.retire());
-        }
-        self.pending_peer_auth.retain(|(device, _)| device != name);
-        self.emit(ControllerEvent::DeviceRemoved(name.clone()));
-    }
-
-    fn station_input(&mut self, name: &InterfaceName, input: StationInput) {
-        let Some(device) = self.devices.get(name) else {
-            return;
-        };
-        let previous_prompt = device.station.awaiting_secrets();
-        let before = device.station.snapshot();
-        let before_snap = self.device_snapshot(device);
-        let commands = self
-            .devices
-            .get_mut(name)
-            .expect("device")
-            .station
-            .handle(now(), input);
-        if let Some(id) = previous_prompt
-            && self.devices[name].station.awaiting_secrets() != Some(id)
-            && self
-                .secret_requests
-                .get(&id)
-                .is_some_and(|(owner, _)| owner == name)
-        {
-            self.secret_requests.remove(&id);
-            // Other radios can share this profile and be waiting on the same agent.
-            self.broadcast_station(&StationInput::SecretsUnavailable(id));
-        }
-        for command in commands {
-            self.station_command(name, command);
-        }
-        if let Some(device) = self.devices.get_mut(name)
-            && !device.hotspot.state().is_active_or_starting()
-            && !matches!(
-                device.station.state(),
-                StationState::ConfiguringL3 { .. }
-                    | StationState::Connected { .. }
-                    | StationState::Reconnecting { .. }
-            )
-        {
-            device.l3 = L3Status::pending();
-        }
-        if let Some(device) = self.devices.get(name) {
-            let after = device.station.snapshot();
-            let after_snap = self.device_snapshot(device);
-            if after_snap != before_snap {
-                self.emit(ControllerEvent::DeviceChanged(after_snap));
-            }
-            station::log_transition(&self.catalog, name, &before, &after);
-        }
-    }
-
-    fn station_command(&mut self, device: &InterfaceName, command: StationCommand) {
-        match command {
-            StationCommand::RequestSecrets { profile } => self.request_secrets(device, profile),
-            StationCommand::RecordConnected { profile } => {
-                station::log_connected(&self.catalog, device, profile);
-                if let Some(exec) = &self.connected_exec {
-                    exec.submit(MarkConnectedJob {
-                        id: profile,
-                        at: unix_now(),
-                    });
-                }
-            }
-            other => {
-                let Some(entry) = self.devices.get_mut(device) else {
-                    return;
-                };
-                let scope = match other {
-                    StationCommand::Scan => {
-                        entry.scan = Arc::default();
-                        Arc::downgrade(&entry.scan)
-                    }
-                    StationCommand::Associate { .. } | StationCommand::Disassociate => {
-                        entry.association = Arc::default();
-                        Arc::downgrade(&entry.association)
-                    }
-                    StationCommand::BindL3 { .. } => Arc::downgrade(&entry.association),
-                    _ => Arc::downgrade(&entry.lifetime),
-                };
-                if let Some(job) =
-                    station::plan_job(&self.catalog, &self.tx, device, &other, &scope)
-                {
-                    entry.exec.submit(DeviceJob::Station(job, scope));
-                }
-            }
-        }
-    }
-
-    fn request_secrets(&mut self, device: &InterfaceName, id: ProfileId) {
-        let Ok(profile) = self.catalog.profile(id) else {
-            return;
-        };
-        let std::collections::btree_map::Entry::Vacant(slot) = self.secret_requests.entry(id)
-        else {
-            return;
-        };
-        let scope = Arc::downgrade(&slot.insert((device.clone(), Arc::default())).1);
-        let reason = self
-            .devices
-            .get(device)
-            .and_then(|d| d.station.snapshot().last_failure)
-            .unwrap_or(FailureReason::SecretsRequired);
-        station::spawn_secret_prompt(
-            self.catalog.clone(),
-            self.agent.clone(),
-            self.tx.clone(),
-            self.config.agent_timeout,
-            SecretRequest {
-                device: device.clone(),
-                profile: id,
-                ssid: profile.ssid,
-                security: profile.security,
-                reason,
-            },
-            scope,
-        );
-    }
-
-    fn hotspot_input(&mut self, name: &InterfaceName, input: HotspotInput) {
-        let Some(device) = self.devices.get(name) else {
-            return;
-        };
-        let was_active = device.hotspot.state().is_active_or_starting();
-        let before_snap = self.device_snapshot(device);
-        let commands = self
-            .devices
-            .get_mut(name)
-            .expect("device")
-            .hotspot
-            .handle(now(), input);
-        for command in commands {
-            let secret = if matches!(command, HotspotCommand::StartAp(_)) {
-                self.devices
-                    .get_mut(name)
-                    .and_then(|d| d.hotspot_secret.take())
-            } else {
-                None
-            };
-            let entry = self.devices.get_mut(name).expect("device");
-            let scope = entry.ap_id.expect("hotspot command has an owner");
-            if let Some(job) = hotspot::plan_job(&self.tx, name, secret, command, scope) {
-                entry.exec.submit(DeviceJob::Hotspot(job, scope));
-            }
-        }
-        let stopped_now = if let Some(device) = self.devices.get_mut(name) {
-            let is_active = device.hotspot.state().is_active_or_starting();
-            if was_active && !is_active {
-                device.ap_id = None;
-                device.hotspot_secret = None;
-                device.hotspot_gateway = None;
-                device.l3 = L3Status::pending();
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
-        if let Some(device) = self.devices.get(name) {
-            let after_snap = self.device_snapshot(device);
-            if after_snap != before_snap {
-                self.emit(ControllerEvent::DeviceChanged(after_snap));
-            }
-        }
-        if stopped_now {
-            self.station_input(name, StationInput::SetHotspotActive(false));
-        }
-    }
-
-    fn broadcast_station(&mut self, input: &StationInput) {
-        let names: Vec<InterfaceName> = self.devices.keys().cloned().collect();
-        for name in names {
-            self.station_input(&name, input.clone());
-        }
-    }
-
-    fn stop_all_hotspots(&mut self, unavailable: bool) {
-        let names: Vec<InterfaceName> = self
-            .devices
-            .iter()
-            .filter(|(_, d)| d.hotspot.state().is_active_or_starting())
-            .map(|(n, _)| n.clone())
-            .collect();
-        let input = if unavailable {
-            HotspotInput::DeviceUnavailable
-        } else {
-            HotspotInput::Stop
-        };
-        for name in names {
-            self.hotspot_input(&name, input.clone());
-        }
-    }
-
-    // ----- sessions ------------------------------------------------------
-
-    fn check_session_slot(&self, device: &InterfaceName) -> Result<(), ControllerError> {
-        if !self.radio_usable() {
-            return Err(ControllerError::WirelessDisabled);
-        }
-        let entry = self
-            .devices
-            .get(device)
-            .ok_or_else(|| ControllerError::NoSuchDevice(device.to_string()))?;
-        if self.p2p.is_none() || !entry.info.capabilities.p2p {
-            return Err(ControllerError::NotSupported(format!(
-                "{device} does not support Wi-Fi Direct"
-            )));
-        }
-        if entry.hotspot.state().is_active_or_starting() {
-            return Err(ControllerError::Busy(format!(
-                "{device} is running a hotspot"
-            )));
-        }
-        if let Some(active) = entry.session {
-            return Err(ControllerError::Busy(format!(
-                "{device} already has P2P session {active}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn insert_session(
-        &mut self,
-        device: &InterfaceName,
-        incoming: bool,
-        machine: P2pSession,
-        commands: Vec<SessionCommand>,
-    ) -> SessionId {
-        let id = SessionId(self.next_session);
-        self.next_session += 1;
-        let session = Session {
-            device: device.clone(),
-            incoming,
-            machine,
-        };
-        let snapshot = Self::session_snapshot(id, &session);
-        self.sessions.insert(id, session);
-        if let Some(entry) = self.devices.get_mut(device) {
-            entry.session = Some(id);
-        }
-        self.emit(ControllerEvent::SessionAdded(snapshot));
-        for command in commands {
-            self.session_command(id, command);
-        }
-        id
-    }
-
-    fn create_session(
-        &mut self,
-        device: &InterfaceName,
-        peer: MacAddress,
-        method: WpsMethod,
-        go_intent: Option<GoIntent>,
-        persistent: bool,
-        incoming: bool,
-    ) -> Result<SessionId, ControllerError> {
-        self.check_session_slot(device)?;
-        let frequency = self
-            .devices
-            .get(device)
-            .and_then(|entry| entry.station.connected_bss())
-            .map(|bss| bss.frequency);
-        let (machine, commands) = P2pSession::start_with_options(
-            self.config.session.clone(),
-            peer,
-            method,
-            go_intent.unwrap_or(self.config.default_go_intent),
-            persistent,
-            p2p::preferred_non_dfs_5ghz(frequency),
-        );
-        Ok(self.insert_session(device, incoming, machine, commands))
-    }
-
-    fn create_autonomous_session(
-        &mut self,
-        device: &InterfaceName,
-        frequency: Option<u32>,
-        persistent: bool,
-    ) -> Result<SessionId, ControllerError> {
-        self.check_session_slot(device)?;
-        let (machine, commands) = P2pSession::start_autonomous_with_options(
-            self.config.session.clone(),
-            frequency,
-            persistent,
-        );
-        Ok(self.insert_session(device, false, machine, commands))
-    }
-
-    fn create_persistent_session(
-        &mut self,
-        device: &InterfaceName,
-        group_id: P2pGroupId,
-        peer: Option<MacAddress>,
-        frequency: Option<u32>,
-        incoming: bool,
-    ) -> Result<SessionId, ControllerError> {
-        self.check_session_slot(device)?;
-        let group = self.catalog.p2p_group(group_id)?;
-        let target_peer = peer.or(group.peer).ok_or_else(|| {
-            ControllerError::InvalidArgument(
-                "peer address is required for this persistent group".to_owned(),
-            )
-        })?;
-        let (machine, commands) = P2pSession::connect_persistent(
-            self.config.session.clone(),
-            group_id,
-            target_peer,
-            frequency,
-        );
-        Ok(self.insert_session(device, incoming, machine, commands))
-    }
-
-    fn create_persistent_autonomous_session(
-        &mut self,
-        device: &InterfaceName,
-        group_id: P2pGroupId,
-        frequency: Option<u32>,
-    ) -> Result<SessionId, ControllerError> {
-        self.check_session_slot(device)?;
-        let group = self.catalog.p2p_group(group_id)?;
-        if group.role != P2pRole::GroupOwner {
-            return Err(ControllerError::InvalidArgument(
-                "only group-owner persistent groups can be started autonomously".to_owned(),
-            ));
-        }
-        let (machine, commands) =
-            P2pSession::start_persistent_group(self.config.session.clone(), group_id, frequency);
-        Ok(self.insert_session(device, false, machine, commands))
-    }
-
-    fn session_input(&mut self, id: SessionId, input: SessionInput) {
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return;
-        };
-        let before = Self::session_snapshot(id, session);
-        let commands = session.machine.handle(now(), input);
-        for command in commands {
-            self.session_command(id, command);
-        }
-        let Some(session) = self.sessions.get(&id) else {
-            return;
-        };
-        let after = Self::session_snapshot(id, session);
-        if after != before {
-            tracing::info!(
-                session = %id,
-                state = after.state,
-                role = ?after.role,
-                failure = ?after.failure,
-                "P2P session changed"
-            );
-            self.emit(ControllerEvent::SessionChanged(after));
-        }
-        if session.machine.is_closed()
-            && let Some(session) = self.sessions.remove(&id)
-        {
-            if let Some(device) = self.devices.get_mut(&session.device)
-                && device.session == Some(id)
-            {
-                device.session = None;
-            }
-
-            self.emit(ControllerEvent::SessionRemoved(id));
-        }
-    }
-
-    fn session_command(&mut self, id: SessionId, command: SessionCommand) {
-        if let Some(session) = self.sessions.get(&id)
-            && let Some(job) = p2p::plan_job(&self.catalog, &self.tx, id, &session.device, command)
-        {
-            self.devices[&session.device].sessions.submit(job);
-        }
-    }
-
-    fn on_session_connect_accepted(&mut self, id: SessionId, pin: Option<WpsPin>) {
-        if let (Some(pin), Some(agent), Some(session)) =
-            (pin.clone(), self.agent.clone(), self.sessions.get(&id))
-            && let Some(peer) = session.machine.peer()
-        {
-            let display = PinDisplay {
-                session: id,
-                peer,
-                pin,
-            };
-            tokio::spawn(async move { agent.display_pin(display).await });
-        }
-        self.session_input(id, SessionInput::ConnectAccepted { generated_pin: pin });
-    }
-
-    fn session_for_device(&self, device: &InterfaceName) -> Option<SessionId> {
-        self.devices.get(device).and_then(|d| d.session)
-    }
-
     // ----- inbound events ------------------------------------------------
-
-    fn on_catalog(&mut self, event: &CatalogEvent) {
-        match event {
-            CatalogEvent::ProfileAdded(_)
-            | CatalogEvent::ProfileChanged(_)
-            | CatalogEvent::ProfileRemoved(_) => self.sync_profiles_if_stale(),
-            CatalogEvent::SecretsChanged { profile, available } => {
-                self.secret_requests.remove(profile);
-                let input = if *available {
-                    StationInput::SecretsUpdated(*profile)
-                } else {
-                    StationInput::SecretsUnavailable(*profile)
-                };
-                self.broadcast_station(&input);
-            }
-            CatalogEvent::CertAdded(_)
-            | CatalogEvent::CertRemoved(_)
-            | CatalogEvent::P2pGroupAdded(_)
-            | CatalogEvent::P2pGroupChanged(_)
-            | CatalogEvent::P2pGroupRemoved(_) => {}
-        }
-    }
-
-    fn sync_profiles_if_stale(&mut self) {
-        let rev = self.catalog.profile_revision();
-        if rev != self.synced_profile_revision {
-            self.synced_profile_revision = rev;
-            let all = self.catalog.profiles();
-            self.broadcast_station(&StationInput::ProfilesChanged(all));
-        }
-    }
-
-    fn on_wlan(&mut self, event: WlanEvent) {
-        match event {
-            WlanEvent::DeviceAdded(device) => self.device_added(device),
-            WlanEvent::DeviceRemoved(name) => self.device_removed(&name),
-            WlanEvent::Link { device, status } => match status {
-                LinkStatus::Connected { ssid, bssid } => {
-                    self.station_input(&device, StationInput::LinkConnected { ssid, bssid });
-                }
-                LinkStatus::Disconnected => {
-                    self.station_input(&device, StationInput::LinkDisconnected);
-                }
-                LinkStatus::Connecting => {}
-            },
-            WlanEvent::AuthFailed { device } => {
-                self.station_input(&device, StationInput::AuthFailed);
-            }
-            WlanEvent::ConnectFailed { device, error } => {
-                self.station_input(
-                    &device,
-                    StationInput::CommandFailed {
-                        command: StationCommandKind::Associate,
-                        reason: error.into(),
-                    },
-                );
-            }
-            WlanEvent::ScanFinished { device, result } => {
-                self.station_input(
-                    &device,
-                    StationInput::ScanFinished(result.map_err(FailureReason::from)),
-                );
-            }
-            WlanEvent::HardwareEnabled(enabled) => self.apply_hardware_enabled(enabled),
-        }
-    }
-
-    fn on_ap(&mut self, event: ApEvent) {
-        let (device, id, input) = match event {
-            ApEvent::Started {
-                device,
-                id,
-                frequency,
-            } => (device, id, HotspotInput::ApStarted { frequency }),
-            ApEvent::Stopped { device, id } => (device, id, HotspotInput::ApStopped),
-            ApEvent::Failed { device, id, error } => {
-                (device, id, HotspotInput::ApFailed(error.into()))
-            }
-            ApEvent::ClientConnected { device, id, mac } => {
-                (device, id, HotspotInput::ClientConnected(mac))
-            }
-            ApEvent::ClientDisconnected { device, id, mac } => {
-                (device, id, HotspotInput::ClientDisconnected(mac))
-            }
-        };
-        if self.devices.get(&device).and_then(|entry| entry.ap_id) == Some(id) {
-            self.hotspot_input(&device, input);
-        }
-    }
 
     fn invalidate_authorizations(&mut self) {
         self.pending_peer_auth.clear();
@@ -1411,238 +777,6 @@ impl RadioCoordinator {
         }
     }
 
-    // Control requests and backend events arrive on separate queues. Apply
-    // already queued events under the old radio state before enabling the
-    // radio. Never drain an unbounded stream.
-    fn drain_pending_p2p(&mut self, events: &mut Option<Subscription<P2pEvent>>) {
-        if let Some(events) = events {
-            for _ in 0..events.len() {
-                if let Ok(event) = events.try_recv() {
-                    self.on_p2p(event);
-                }
-            }
-        }
-    }
-
-    fn on_p2p(&mut self, event: P2pEvent) {
-        match event {
-            P2pEvent::PeerFound { device, peer } => {
-                if self.radio_usable()
-                    && let Some(entry) = self.devices.get_mut(&device)
-                {
-                    let changed = entry.peers.get(&peer.address) != Some(&peer);
-                    entry.peers.insert(peer.address, peer.clone());
-                    if changed {
-                        self.emit(ControllerEvent::PeerFound { device, peer });
-                    }
-                }
-            }
-            P2pEvent::PeerLost { device, address } => {
-                if let Some(entry) = self.devices.get_mut(&device)
-                    && entry.peers.remove(&address).is_some()
-                {
-                    self.emit(ControllerEvent::PeerLost { device, address });
-                }
-            }
-            P2pEvent::FindStopped { device, id } => {
-                self.update_discovery(&device, |state| {
-                    state.stopped(id);
-                    None
-                });
-            }
-            P2pEvent::NegotiationRequest {
-                device,
-                peer,
-                method,
-            } => self.incoming_request(device, peer, method),
-            P2pEvent::InvitationReceived {
-                device,
-                peer,
-                go_address,
-                persistent,
-            } => self.incoming_invitation(device, peer, go_address, persistent),
-            P2pEvent::GoNegotiationSucceeded { device, role } => {
-                if let Some(id) = self.session_for_device(&device) {
-                    self.session_input(id, SessionInput::GoNegotiationSucceeded { role });
-                }
-            }
-            P2pEvent::GoNegotiationFailed { device, status } => {
-                if let Some(id) = self.session_for_device(&device) {
-                    self.session_input(id, SessionInput::GoNegotiationFailed { status });
-                }
-            }
-            P2pEvent::PersistentGroupFormed {
-                device,
-                role,
-                ssid,
-                go_address,
-                psk,
-            } => self.save_formed_persistent_group(&device, role, ssid, go_address, psk),
-            P2pEvent::GroupStarted {
-                device,
-                group_if,
-                role,
-            } => {
-                if let Some(id) = self.session_for_device(&device) {
-                    self.session_input(id, SessionInput::GroupStarted { group_if, role });
-                } else if let Some(p2p) = self.p2p.clone() {
-                    tracing::warn!(%device, %group_if, "removing a P2P group no session asked for");
-                    tokio::spawn(async move {
-                        if let Err(error) = p2p.remove_group(&device, &group_if).await {
-                            tracing::warn!(%device, %group_if, %error, "failed to remove unexpected P2P group");
-                        }
-                    });
-                }
-            }
-            P2pEvent::GroupFinished { device, group_if } => {
-                if let Some(id) = self.session_for_device(&device) {
-                    self.session_input(id, SessionInput::GroupFinished { group_if });
-                }
-            }
-            P2pEvent::WpsFailed { device } => {
-                if let Some(id) = self.session_for_device(&device) {
-                    self.session_input(id, SessionInput::WpsFailed);
-                }
-            }
-        }
-    }
-
-    fn save_formed_persistent_group(
-        &self,
-        device: &InterfaceName,
-        role: P2pRole,
-        ssid: Ssid,
-        go_address: MacAddress,
-        psk: Secret,
-    ) {
-        let peer = self
-            .session_for_device(device)
-            .and_then(|id| self.sessions.get(&id))
-            .and_then(|s| s.machine.peer());
-        let fallback_name = peer
-            .and_then(|addr| {
-                self.devices
-                    .get(device)
-                    .and_then(|d| d.peers.get(&addr))
-                    .map(|p| p.name.clone())
-            })
-            .unwrap_or_default();
-        if let Some(exec) = &self.group_exec {
-            exec.submit(kestrel_catalog::FormedP2pGroup {
-                role,
-                ssid,
-                go_address,
-                peer,
-                fallback_name,
-                psk,
-                at: unix_now(),
-            });
-        }
-    }
-
-    fn incoming_invitation(
-        &mut self,
-        device: InterfaceName,
-        peer: MacAddress,
-        go_address: MacAddress,
-        persistent: bool,
-    ) {
-        if !persistent {
-            return;
-        }
-        let Some(entry) = self.devices.get(&device) else {
-            return;
-        };
-        if entry.session.is_some()
-            || entry.hotspot.state().is_active_or_starting()
-            || !self.radio_usable()
-        {
-            return;
-        }
-        let Some(group) = self.catalog.find_p2p_group_for_invitation(go_address, peer) else {
-            return;
-        };
-        let Some(agent) = self.agent.clone() else {
-            return;
-        };
-        let scope = Arc::downgrade(&entry.authorization);
-        if !self.pending_peer_auth.insert((device.clone(), peer)) {
-            return;
-        }
-        let request = PeerRequest {
-            device: device.clone(),
-            peer,
-            peer_name: entry.peers.get(&peer).map(|p| p.name.clone()),
-            method: RequestedMethod::PushButton,
-        };
-        let tx = self.tx.clone();
-        let timeout = self.config.agent_timeout;
-        let group_id = group.id;
-        tokio::spawn(async move {
-            let accepted = tokio::time::timeout(timeout, agent.authorize_peer(request))
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-            let _ = tx.send(Msg::IncomingInvitationAuthorized {
-                scope,
-                device,
-                peer,
-                group_id,
-                accepted,
-            });
-        });
-    }
-
-    fn incoming_request(
-        &mut self,
-        device: InterfaceName,
-        peer: MacAddress,
-        method: RequestedMethod,
-    ) {
-        let Some(entry) = self.devices.get(&device) else {
-            return;
-        };
-        if entry.session.is_some()
-            || entry.hotspot.state().is_active_or_starting()
-            || !self.radio_usable()
-        {
-            return;
-        }
-        let Some(agent) = self.agent.clone() else {
-            tracing::info!(%device, %peer, "incoming P2P request declined: no agent registered");
-            return;
-        };
-        let scope = Arc::downgrade(&entry.authorization);
-        if !self.pending_peer_auth.insert((device.clone(), peer)) {
-            return;
-        }
-        let request = PeerRequest {
-            device: device.clone(),
-            peer,
-            peer_name: entry.peers.get(&peer).map(|p| p.name.clone()),
-            method,
-        };
-        let tx = self.tx.clone();
-        let timeout = self.config.agent_timeout;
-        tokio::spawn(async move {
-            let method = if let Ok(method) =
-                tokio::time::timeout(timeout, agent.authorize_peer(request)).await
-            {
-                method
-            } else {
-                tracing::warn!(%device, %peer, "agent did not authorize peer in time");
-                None
-            };
-            let _ = tx.send(Msg::IncomingAuthorized {
-                scope,
-                device,
-                peer,
-                method,
-            });
-        });
-    }
-
     fn on_l3(&mut self, event: L3Event) {
         let L3Event { link, status } = event;
         if let Some(device) = self.devices.get(&link) {
@@ -1651,11 +785,11 @@ impl RadioCoordinator {
             {
                 return;
             }
-            let before_snap = self.device_snapshot(device);
-            self.devices.get_mut(&link).expect("device").l3 = status.clone();
-            let after_snap = self.device_snapshot(&self.devices[&link]);
-            if after_snap != before_snap {
-                self.emit(ControllerEvent::DeviceChanged(after_snap));
+            if device.l3 != status {
+                self.devices.get_mut(&link).expect("device").l3 = status.clone();
+                self.emit(ControllerEvent::DeviceChanged(
+                    self.device_snapshot(&self.devices[&link]),
+                ));
             }
             if self.devices[&link].hotspot.state().is_active_or_starting() {
                 match &status.phase {
@@ -1799,368 +933,6 @@ impl RadioCoordinator {
             }
             Msg::Shutdown(_) => unreachable!("handled in run"),
         }
-    }
-
-    fn on_incoming_authorized(
-        &mut self,
-        device: &InterfaceName,
-        peer: MacAddress,
-        method: Option<WpsMethod>,
-    ) {
-        if let Some(method) = method {
-            if let Err(error) = self.create_session(device, peer, method, None, false, true) {
-                tracing::warn!(%device, %peer, %error, "cannot accept P2P request");
-            }
-        } else {
-            tracing::info!(%device, %peer, "P2P request rejected by the agent");
-        }
-    }
-
-    fn on_request(&mut self, request: Request) {
-        match request {
-            Request::Devices(..)
-            | Request::Device(..)
-            | Request::Scan(..)
-            | Request::Connect(..)
-            | Request::Disconnect(..)
-            | Request::SetAutoconnect(..)
-            | Request::StartHotspot { .. }
-            | Request::StopHotspot(..) => self.on_device_request(request),
-            Request::RadioSnapshot(..)
-            | Request::WirelessEnabled(..)
-            | Request::SetWirelessEnabled(..)
-            | Request::WirelessHardwareEnabled(..)
-            | Request::SetHardwareEnabled(..)
-            | Request::SetSuspended(..)
-            | Request::OnlineState(..)
-            | Request::DefaultDevice(..)
-            | Request::SetAgent(..) => self.on_radio_request(request),
-            other => self.on_p2p_request(other),
-        }
-    }
-
-    fn on_device_request(&mut self, request: Request) {
-        match request {
-            Request::Devices(reply) => {
-                let _ = reply.send(
-                    self.devices
-                        .values()
-                        .map(|device| self.device_snapshot(device))
-                        .collect(),
-                );
-            }
-            Request::Device(name, reply) => {
-                let _ = reply.send(
-                    self.devices
-                        .get(&name)
-                        .map(|device| self.device_snapshot(device)),
-                );
-            }
-            Request::Scan(device, reply) => {
-                let result = self.require_enabled_device(&device).and_then(|()| {
-                    if self.devices[&device]
-                        .hotspot
-                        .state()
-                        .is_active_or_starting()
-                    {
-                        return Err(ControllerError::Busy(format!(
-                            "{device} is running a hotspot"
-                        )));
-                    }
-                    Ok(())
-                });
-                if result.is_ok() {
-                    self.station_input(&device, StationInput::Scan);
-                }
-                let _ = reply.send(result);
-            }
-            Request::Connect(device, profile, reply) => {
-                self.sync_profiles_if_stale();
-                let result = self.require_enabled_device(&device).and_then(|()| {
-                    if self.devices[&device]
-                        .hotspot
-                        .state()
-                        .is_active_or_starting()
-                    {
-                        return Err(ControllerError::Busy(format!(
-                            "{device} is running a hotspot"
-                        )));
-                    }
-                    self.catalog.profile(profile)?;
-                    Ok(())
-                });
-                if result.is_ok() {
-                    self.station_input(&device, StationInput::Connect(profile));
-                }
-                let _ = reply.send(result);
-            }
-            Request::Disconnect(device, reply) => {
-                let result = self.require_enabled_device(&device);
-                if result.is_ok() {
-                    self.station_input(&device, StationInput::Disconnect);
-                }
-                let _ = reply.send(result);
-            }
-            Request::SetAutoconnect(device, enabled, reply) => {
-                let result = self.require_enabled_device(&device);
-                if result.is_ok() {
-                    self.station_input(&device, StationInput::SetAutoconnect(enabled));
-                }
-                let _ = reply.send(result);
-            }
-            Request::StartHotspot {
-                device,
-                config,
-                secret,
-                reply,
-            } => {
-                let _ = reply.send(self.start_hotspot(&device, config, secret));
-            }
-            Request::StopHotspot(device, reply) => {
-                let result = if self.devices.contains_key(&device) {
-                    self.hotspot_input(&device, HotspotInput::Stop);
-                    Ok(())
-                } else {
-                    Err(ControllerError::NoSuchDevice(device.to_string()))
-                };
-                let _ = reply.send(result);
-            }
-            _ => unreachable!("handled by on_request"),
-        }
-    }
-
-    fn on_radio_request(&mut self, request: Request) {
-        match request {
-            Request::RadioSnapshot(reply) => {
-                let _ = reply.send(self.radio_snapshot());
-            }
-            Request::WirelessEnabled(reply) => {
-                let _ = reply.send(self.wireless_enabled);
-            }
-            Request::SetWirelessEnabled(enabled, reply) => {
-                self.handle_set_wireless_enabled(enabled, reply);
-            }
-            Request::WirelessHardwareEnabled(reply) => {
-                let _ = reply.send(self.hardware_enabled);
-            }
-            Request::SetHardwareEnabled(enabled, reply) => {
-                self.apply_hardware_enabled(enabled);
-                let _ = reply.send(());
-            }
-            Request::SetSuspended(suspended, reply) => {
-                self.apply_suspended(suspended);
-                let _ = reply.send(());
-            }
-            Request::OnlineState(reply) => {
-                let _ = reply.send(self.online_state());
-            }
-            Request::DefaultDevice(reply) => {
-                let _ = reply.send(self.default_device());
-            }
-            Request::SetAgent(agent, reply) => {
-                tracing::info!(registered = agent.is_some(), "agent changed");
-                self.invalidate_authorizations();
-                self.agent = agent;
-                let _ = reply.send(());
-            }
-            _ => unreachable!("handled by on_request"),
-        }
-    }
-
-    fn handle_set_wireless_enabled(&mut self, enabled: bool, reply: Reply<()>) {
-        if enabled != self.wireless_enabled {
-            tracing::info!(enabled, "wireless toggled");
-            self.wireless_enabled = enabled;
-            self.emit(ControllerEvent::WirelessEnabled(enabled));
-            self.broadcast_station(&StationInput::SetEnabled(enabled));
-            if !enabled {
-                self.quiesce_radio();
-            }
-        }
-        if let Some(exec) = &self.state_exec {
-            exec.submit((enabled, reply));
-        } else {
-            let _ = reply.send(Err(ControllerError::Stopped));
-        }
-    }
-
-    fn on_p2p_request(&mut self, request: Request) {
-        match request {
-            Request::P2pFind(..)
-            | Request::P2pStopFind(..)
-            | Request::P2pSetWfdSubelements(..)
-            | Request::Peers(..) => self.on_p2p_discovery_request(request),
-            other => self.on_p2p_session_request(other),
-        }
-    }
-
-    fn on_p2p_discovery_request(&mut self, request: Request) {
-        match request {
-            Request::P2pFind(device, timeout, reply) => match self.require_p2p_device(&device) {
-                Ok(_) => {
-                    if self
-                        .devices
-                        .get(&device)
-                        .is_some_and(|d| d.hotspot.state().is_active_or_starting())
-                    {
-                        let _ = reply.send(Err(ControllerError::Busy(format!(
-                            "{device} has an active hotspot"
-                        ))));
-                        return;
-                    }
-                    self.expire_discoveries();
-                    let id = DiscoveryId(self.next_find);
-                    self.next_find += 1;
-                    self.update_discovery(&device, |state| {
-                        state.find(tokio::time::Instant::now(), id, timeout, reply)
-                    });
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            },
-            Request::P2pStopFind(device, reply) => match self.require_p2p_device(&device) {
-                Ok(_) => self.update_discovery(&device, |state| state.stop(reply)),
-                Err(ControllerError::WirelessDisabled)
-                    if self.devices[&device].info.capabilities.p2p =>
-                {
-                    let _ = reply.send(Ok(()));
-                }
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                }
-            },
-            Request::P2pSetWfdSubelements(device, wfd_subelements, reply) => {
-                match self.require_p2p_device(&device) {
-                    Ok(p2p) => {
-                        let config = P2pDeviceConfig {
-                            device_name: self.config.p2p_device_name.clone(),
-                            wfd_subelements,
-                        };
-                        self.devices[&device].exec.submit(DeviceJob::ConfigureP2p {
-                            p2p,
-                            device,
-                            config,
-                            reply: Some(reply),
-                        });
-                    }
-                    Err(error) => {
-                        let _ = reply.send(Err(error));
-                    }
-                }
-            }
-            Request::Peers(device, reply) => {
-                let result = self
-                    .require_p2p_device(&device)
-                    .map(|_| self.devices[&device].peers.values().cloned().collect());
-                let _ = reply.send(result);
-            }
-            _ => unreachable!("handled by on_p2p_request"),
-        }
-    }
-
-    fn on_p2p_session_request(&mut self, request: Request) {
-        match request {
-            Request::P2pConnect {
-                device,
-                peer,
-                method,
-                go_intent,
-                persistent,
-                reply,
-            } => {
-                let _ = reply
-                    .send(self.create_session(&device, peer, method, go_intent, persistent, false));
-            }
-            Request::P2pStartGroup {
-                device,
-                frequency,
-                persistent,
-                reply,
-            } => {
-                let _ = reply.send(self.create_autonomous_session(&device, frequency, persistent));
-            }
-            Request::P2pConnectPersistent {
-                device,
-                group,
-                peer,
-                frequency,
-                reply,
-            } => {
-                let _ = reply
-                    .send(self.create_persistent_session(&device, group, peer, frequency, false));
-            }
-            Request::P2pStartPersistentGroup {
-                device,
-                group,
-                frequency,
-                reply,
-            } => {
-                let _ = reply
-                    .send(self.create_persistent_autonomous_session(&device, group, frequency));
-            }
-            Request::Sessions(reply) => {
-                let _ = reply.send(
-                    self.sessions
-                        .iter()
-                        .map(|(id, s)| Self::session_snapshot(*id, s))
-                        .collect(),
-                );
-            }
-            Request::Session(id, reply) => {
-                let _ = reply.send(
-                    self.sessions
-                        .get(&id)
-                        .map(|s| Self::session_snapshot(id, s)),
-                );
-            }
-            Request::CloseSession(id, reply) => {
-                if self.sessions.contains_key(&id) {
-                    self.session_input(id, SessionInput::Close);
-                    let _ = reply.send(Ok(()));
-                } else {
-                    let _ = reply.send(Err(ControllerError::NoSuchSession(id)));
-                }
-            }
-            _ => unreachable!("handled by on_p2p_request"),
-        }
-    }
-
-    fn start_hotspot(
-        &mut self,
-        device: &InterfaceName,
-        config: ModelHotspotConfig,
-        secret: Option<Secret>,
-    ) -> Result<(), ControllerError> {
-        self.require_enabled_device(device)?;
-        let entry = &self.devices[device];
-        if self.ap.is_none() || !entry.info.capabilities.access_point {
-            return Err(ControllerError::NotSupported(format!(
-                "{device} does not support SoftAP"
-            )));
-        }
-        if let Some(session) = entry.session {
-            return Err(ControllerError::Busy(format!(
-                "{device} has active P2P session {session}"
-            )));
-        }
-        if entry.hotspot.state().is_active_or_starting() {
-            return Err(ControllerError::Busy(format!(
-                "{device} already has an active hotspot"
-            )));
-        }
-        if entry.discovery.in_progress() {
-            return Err(ControllerError::Busy(format!(
-                "{device} is discovering P2P peers"
-            )));
-        }
-        let entry = self.devices.get_mut(device).expect("device");
-        entry.hotspot_secret = secret;
-        entry.ap_id = Some(ApId(self.next_ap));
-        self.next_ap += 1;
-        self.station_input(device, StationInput::SetHotspotActive(true));
-        self.hotspot_input(device, HotspotInput::Start(config));
-        Ok(())
     }
 
     fn require_enabled_device(&self, device: &InterfaceName) -> Result<(), ControllerError> {

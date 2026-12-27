@@ -27,13 +27,13 @@ Public documentation follows the Diátaxis four-quadrant layout:
 
 - **[Tutorials](tutorials/index.md)**: end-to-end walkthrough from a clean checkout to a working wireless connection.
 - **[How-To Guides](how-to/index.md)**: task-focused procedures for installation, daily Wi-Fi, 802.1X, hotspots, P2P, scripting, and troubleshooting.
-- **[Reference](reference/index.md)**: exact specifications for [CLI & Daemon Commands](reference/commands.md), [Configuration & Storage](reference/configuration.md), [Failures, Errors, and Capabilities](reference/failures-and-errors.md), [State Model](reference/state-model.md), and the [D-Bus API](dbus-api.md).
+- **[Reference](reference/index.md)**: exact specifications for [CLI & Daemon Commands](reference/commands.md), [Configuration & Storage](reference/configuration.md), [Failures, Errors, and Capabilities](reference/failures-and-errors.md), [State Model](reference/state-model.md), and the [D-Bus API](reference/dbus-api.md).
 - **[Explanation](explanation/index.md)**: design rationale covering [Architecture Overview](explanation/architecture-overview.md), [Ownership and Crash Safety](explanation/ownership-and-crash-safety.md), and [Power, rfkill, and Credential Resilience](explanation/power-and-rfkill.md).
 
 ---
 
 ## Project & Contributor Docs
 
-- **[Project README](../README.md)** and **[Roadmap](../ROADMAP.md)** · [Hardware Validation](hardware-validation.md).
+- **[Project README](../README.md)** · [Hardware Validation](dev/guides/hardware-validation.md).
 - **[Architecture](../ARCHITECTURE.md)** and **[Architecture Decision Records](adr/README.md)**.
-- **[Contributor Documentation](dev/build-and-run.md)**: [Build & Run](dev/build-and-run.md), [Testing](dev/testing.md), [Subsystems](dev/subsystems.md), and [Documentation Standards](dev/standards/taxonomy.md).
+- **[Contributor Documentation](dev/guides/build-and-run.md)**: [Build & Run](dev/guides/build-and-run.md), [Testing](dev/guides/testing.md), [Subsystems](dev/subsystems.md), and [Documentation Standards](dev/standards/documentation.md).

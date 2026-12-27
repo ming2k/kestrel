@@ -9,7 +9,7 @@ use kestrel_api::client::Client;
 use serde_json::{Value, json};
 
 use crate::common::{
-    CliResult, addresses_text, device_json, format_profile_label, json_str_or_dash,
+    CliResult, addresses_text, device_json, format_age, format_profile_label, json_str_or_dash,
     json_string_list, link_has_l3, print, print_table, resolve_device, short_id, signal_text,
 };
 
@@ -151,6 +151,32 @@ async fn resolve_needing_labels(client: &Client, value: &Value) -> Vec<String> {
     labels
 }
 
+fn print_station_progress(value: &Value) {
+    if value["scanning"].as_bool() == Some(true) {
+        println!("Scanning: yes");
+    }
+    if let Some(at) = value["last_scan_time"].as_u64().filter(|at| *at != 0) {
+        println!("Last successful scan: {}", format_age(at));
+    }
+    if let Some(error) = value["scan_failure_detail"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        println!("Last scan failed: {}", crate::common::terminal_text(error));
+    }
+    if let Some(attempt) = value["attempt"].as_u64().filter(|attempt| *attempt != 0) {
+        println!("Attempt: {attempt}");
+    }
+    if let Some(retry) = value["retry_at_ms"].as_u64().filter(|ms| *ms != 0) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seconds = u128::from(retry).saturating_sub(now).div_ceil(1000);
+        println!("Retry in: {seconds}s");
+    }
+}
+
 fn print_device_detail(value: &Value, needing_labels: &[String]) {
     let state = value["state"].as_str().unwrap_or("");
     let active = link_has_l3(state);
@@ -172,10 +198,11 @@ fn print_device_detail(value: &Value, needing_labels: &[String]) {
     };
     println!("Interface: {}", value["interface"].as_str().unwrap_or(""));
     println!("State: {state}");
-    if value["scanning"].as_bool() == Some(true) {
-        println!("Scanning: yes");
-    }
-    println!("SSID: {}", json_str_or_dash(value, "ssid"));
+    print_station_progress(value);
+    println!(
+        "SSID: {}",
+        crate::common::terminal_text(json_str_or_dash(value, "ssid"))
+    );
     println!("BSSID: {}", json_str_or_dash(value, "bssid"));
     println!("Security: {}", json_str_or_dash(value, "security"));
     let frequency = value["frequency"].as_u64().unwrap_or(0);
@@ -219,7 +246,10 @@ fn print_device_detail(value: &Value, needing_labels: &[String]) {
             "off"
         }
     );
-    println!("Network: {}", format_profile_from_json(value));
+    println!(
+        "Network: {}",
+        crate::common::terminal_text(&format_profile_from_json(value))
+    );
     if !needing_labels.is_empty() {
         println!("Networks needing secrets: {}", needing_labels.join(", "));
     }
@@ -229,7 +259,10 @@ fn print_device_detail(value: &Value, needing_labels: &[String]) {
         if detail.is_empty() {
             println!("Last failure: {last_failure}");
         } else {
-            println!("Last failure: {last_failure} ({detail})");
+            println!(
+                "Last failure: {last_failure} ({})",
+                crate::common::terminal_text(detail)
+            );
         }
     }
 }

@@ -54,8 +54,8 @@ Kestrel separates read-only administrator settings (`/etc/kestrel/kestrel.toml`)
 
 | Key | Default | Valid Range | Description |
 | :--- | :--- | :--- | :--- |
-| `scan` | `15` | `1..=3600` | Active Wi-Fi scan timeout. |
-| `association` | `30` | `1..=3600` | L2 association timeout. |
+| `scan` | `15` | `1..=3600` | Full scan deadline. The one-channel wake probe uses at most 3 seconds within its own deadline. |
+| `association` | `30` | `1..=3600` | L2 association deadline. An initial automatic non-enterprise attempt can switch to a visible alternative after 12 seconds. See [station rules](state-model.md#key-rules). |
 | `l3` | `30` | `1..=3600` | L3 readiness timeout (station, P2P, and hotspot). |
 | `link_grace` | `10` | `0..=600` | Grace period for backend roaming on link drop before releasing L3. |
 | `negotiation` | `120` | `1..=3600` | P2P GO negotiation timeout. |

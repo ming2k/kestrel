@@ -98,6 +98,19 @@ impl Manager {
         &self.default_device
     }
 
+    /// Enumerate exported radios without serializing profiles, certificates
+    /// or P2P sessions through `ObjectManager`.
+    async fn list_devices(&self) -> Vec<OwnedObjectPath> {
+        self.shared
+            .exported
+            .devices
+            .lock()
+            .await
+            .iter()
+            .map(crate::device_path)
+            .collect()
+    }
+
     async fn set_wireless_enabled(
         &self,
         #[zbus(header)] header: Header<'_>,

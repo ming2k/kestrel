@@ -15,7 +15,8 @@ use kestrel_ports::p2p::{
     PersistentGroupConnect,
 };
 use kestrel_ports::wlan::{
-    Capabilities, ConnectRequest, LinkStatus, WlanDevice, WlanEvent, WlanProvider,
+    AssociationId, Capabilities, ConnectRequest, LinkStatus, ScanId, WlanDevice, WlanEvent,
+    WlanProvider,
 };
 use kestrel_ports::{EventBus, PortError, PortResult, Subscription};
 
@@ -23,6 +24,7 @@ use kestrel_ports::{EventBus, PortError, PortResult, Subscription};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WlanCall {
     StartScan(InterfaceName),
+    StartScanFrequency(InterfaceName, u32),
     Connect {
         device: InterfaceName,
         ssid: Ssid,
@@ -84,6 +86,7 @@ struct State {
     devices: Vec<WlanDevice>,
     visible: Vec<Bss>,
     links: BTreeMap<InterfaceName, LinkStatus>,
+    associations: BTreeMap<InterfaceName, AssociationId>,
     calls: Vec<WlanCall>,
     /// Passwords the fake access points accept, by SSID. Missing means any.
     passwords: BTreeMap<Ssid, String>,
@@ -93,6 +96,7 @@ struct State {
     auto_ap: bool,
     active_ap: BTreeMap<InterfaceName, kestrel_ports::ap::ApId>,
     hardware_enabled: bool,
+    fail_scan: Option<PortError>,
     fail_connect: Option<PortError>,
     fail_start_ap: Option<PortError>,
     fail_start_group: Option<PortError>,
@@ -198,6 +202,7 @@ impl FakeWlan {
             let mut state = self.lock();
             state.devices.retain(|d| &d.name != name);
             state.links.remove(name);
+            state.associations.remove(name);
             state.active_ap.remove(name);
             state.discovery.discoveries.remove(name);
         }
@@ -216,6 +221,10 @@ impl FakeWlan {
 
     pub fn set_auto_associate(&self, enabled: bool) {
         self.lock().auto_associate = enabled;
+    }
+
+    pub fn association_id(&self, device: &InterfaceName) -> Option<AssociationId> {
+        self.lock().associations.get(device).copied()
     }
 
     pub fn ap_id(&self, device: &InterfaceName) -> Option<kestrel_ports::ap::ApId> {
@@ -260,6 +269,10 @@ impl FakeWlan {
         self.lock().fail_connect = Some(error);
     }
 
+    pub fn fail_next_scan(&self, error: PortError) {
+        self.lock().fail_scan = Some(error);
+    }
+
     pub fn fail_next_start_ap(&self, error: PortError) {
         self.lock().fail_start_ap = Some(error);
     }
@@ -294,9 +307,14 @@ impl FakeWlan {
     }
 
     pub fn set_link(&self, device: &InterfaceName, status: LinkStatus) {
-        self.lock().links.insert(device.clone(), status.clone());
+        let id = {
+            let mut state = self.lock();
+            state.links.insert(device.clone(), status.clone());
+            state.associations.get(device).copied()
+        };
         self.events.publish(&WlanEvent::Link {
             device: device.clone(),
+            id,
             status,
         });
     }
@@ -344,12 +362,30 @@ impl WlanProvider for FakeWlan {
         Ok(self.lock().hardware_enabled)
     }
 
-    async fn start_scan(&self, device: &InterfaceName) -> PortResult<()> {
+    async fn start_scan(
+        &self,
+        device: &InterfaceName,
+        id: ScanId,
+        frequency: Option<u32>,
+    ) -> PortResult<()> {
         self.require_device(device)?;
-        self.record(WlanCall::StartScan(device.clone()));
-        let visible = self.lock().visible.clone();
+        self.record(match frequency {
+            Some(mhz) => WlanCall::StartScanFrequency(device.clone(), mhz),
+            None => WlanCall::StartScan(device.clone()),
+        });
+        if let Some(error) = self.lock().fail_scan.take() {
+            return Err(error);
+        }
+        let visible = self
+            .lock()
+            .visible
+            .iter()
+            .filter(|bss| frequency.is_none_or(|mhz| bss.frequency == mhz))
+            .cloned()
+            .collect();
         self.events.publish(&WlanEvent::ScanFinished {
             device: device.clone(),
+            id: Some(id),
             result: Ok(visible),
         });
         Ok(())
@@ -363,7 +399,7 @@ impl WlanProvider for FakeWlan {
                 request.security
             )));
         }
-        self.record(WlanCall::Connect {
+        let call = WlanCall::Connect {
             device: device.clone(),
             ssid: request.ssid.clone(),
             security: request.security,
@@ -372,18 +408,19 @@ impl WlanProvider for FakeWlan {
                 .passphrase
                 .as_ref()
                 .map(|s| s.expose().to_owned()),
-        });
-        let (auto, expected, failure) = {
+        };
+        let (auto, expected) = {
             let mut state = self.lock();
+            state.calls.push(call);
+            if let Some(error) = state.fail_connect.take() {
+                return Err(error);
+            }
+            state.associations.insert(device.clone(), request.id);
             (
                 state.auto_associate,
                 state.passwords.get(&request.ssid).cloned(),
-                state.fail_connect.take(),
             )
         };
-        if let Some(error) = failure {
-            return Err(error);
-        }
         self.set_link(device, LinkStatus::Connecting);
         if !auto {
             return Ok(());
@@ -409,21 +446,33 @@ impl WlanProvider for FakeWlan {
         } else {
             self.events.publish(&WlanEvent::AuthFailed {
                 device: device.clone(),
+                id: request.id,
             });
         }
         Ok(())
     }
 
     async fn disconnect(&self, device: &InterfaceName) -> PortResult<()> {
-        self.record(WlanCall::Disconnect(device.clone()));
-        if self.lock().links.contains_key(device) {
-            self.set_link(device, LinkStatus::Disconnected);
-        }
+        let id = {
+            let mut state = self.lock();
+            state.calls.push(WlanCall::Disconnect(device.clone()));
+            let Some(link) = state.links.get_mut(device) else {
+                return Ok(());
+            };
+            *link = LinkStatus::Disconnected;
+            state.associations.remove(device)
+        };
+        self.events.publish(&WlanEvent::Link {
+            device: device.clone(),
+            id,
+            status: LinkStatus::Disconnected,
+        });
         Ok(())
     }
 
     async fn sweep(&self) -> PortResult<()> {
         self.record(WlanCall::Sweep);
+        self.lock().associations.clear();
         Ok(())
     }
 

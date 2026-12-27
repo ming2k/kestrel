@@ -24,6 +24,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 
 use zbus::fdo;
 use zbus::object_server::SignalEmitter;
@@ -89,6 +90,9 @@ struct Peer {
 struct State {
     reject_config: bool,
     reject_frequency: bool,
+    hold_next_scan: bool,
+    held_scan: Option<OwnedObjectPath>,
+    pause_bss_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     next_iface: u32,
     next_network: u32,
     next_bss: u32,
@@ -116,6 +120,16 @@ impl State {
 pub struct FakeWpa {
     connection: zbus::Connection,
     state: Arc<Mutex<State>>,
+}
+
+impl crate::WpaSupplicant {
+    /// Pause signal dispatch without holding the fake D-Bus server's
+    /// object lock. Method calls can still add and remove network objects.
+    pub fn pause_signals(&self) -> oneshot::Sender<()> {
+        let (resume, paused) = oneshot::channel();
+        self.lock().resume_signals = Some(paused);
+        resume
+    }
 }
 
 impl FakeWpa {
@@ -162,6 +176,29 @@ impl FakeWpa {
         self.lock().reject_frequency = true;
     }
 
+    pub fn hold_next_scan(&self) {
+        self.lock().hold_next_scan = true;
+    }
+
+    pub async fn finish_scan(&self, success: bool) -> zbus::Result<()> {
+        let path = self.lock().held_scan.take().expect("held scan");
+        let emitter = SignalEmitter::new(&self.connection, path)?;
+        FakeInterface::scan_done(&emitter, success).await
+    }
+
+    pub fn pause_next_bss_read(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (started, reading) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        self.lock().pause_bss_read = Some((started, paused));
+        (reading, resume)
+    }
+
+    pub async fn unsolicited_scan(&self, device: &str) -> zbus::Result<()> {
+        let path = self.lock().iface_by_name(device).expect("known device");
+        let emitter = SignalEmitter::new(&self.connection, path)?;
+        FakeInterface::scan_done(&emitter, true).await
+    }
+
     /// Network blocks currently configured on all interfaces.
     pub fn network_count(&self) -> usize {
         self.lock().networks.len()
@@ -193,6 +230,17 @@ impl FakeWpa {
         password: Option<&str>,
         security: &str,
     ) -> zbus::Result<()> {
+        self.add_access_point_with_age(ssid, password, security, 0)
+            .await
+    }
+
+    pub async fn add_access_point_with_age(
+        &self,
+        ssid: &str,
+        password: Option<&str>,
+        security: &str,
+        age: u32,
+    ) -> zbus::Result<()> {
         let rsn: Vec<String> = match security {
             "open" => vec![],
             "wpa3" => vec!["sae".into()],
@@ -223,7 +271,14 @@ impl FakeWpa {
         };
         self.connection
             .object_server()
-            .at(ap.path.clone(), FakeBss { ap: ap.clone() })
+            .at(
+                ap.path.clone(),
+                FakeBss {
+                    state: self.state.clone(),
+                    ap: ap.clone(),
+                    age,
+                },
+            )
             .await?;
         let _ = station_paths;
         Ok(())
@@ -666,7 +721,7 @@ impl FakeInterface {
 
     #[zbus(property)]
     fn scanning(&self) -> bool {
-        false
+        self.fake.lock().held_scan.as_ref() == Some(&self.path)
     }
 
     #[zbus(property, name = "BSSs")]
@@ -691,10 +746,26 @@ impl FakeInterface {
 
     async fn scan(
         &self,
-        _args: Dict,
+        args: Dict,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
-        self.fake.record("Scan");
+        if args.get("Type").and_then(|v| <&str>::try_from(v).ok()) != Some("active") {
+            return Err(fdo::Error::InvalidArgs("expected active scan".into()));
+        }
+        if let Some(channels) = args.get("Channels") {
+            let channels = Vec::<(u32, u32)>::try_from(channels.clone())
+                .map_err(|_| fdo::Error::InvalidArgs("expected Channels of type a(uu)".into()))?;
+            self.fake.record(format!("Scan Channels={channels:?}"));
+        } else {
+            self.fake.record("Scan");
+        }
+        {
+            let mut state = self.fake.lock();
+            if std::mem::take(&mut state.hold_next_scan) {
+                state.held_scan = Some(self.path.clone());
+                return Ok(());
+            }
+        }
         Self::scan_done(&emitter, true)
             .await
             .map_err(|e| fdo::Error::Failed(e.to_string()))
@@ -1171,7 +1242,9 @@ impl FakeP2p {
 
 #[derive(Debug)]
 struct FakeBss {
+    state: Arc<Mutex<State>>,
     ap: Ap,
+    age: u32,
 }
 
 #[zbus::interface(name = "fi.w1.wpa_supplicant1.BSS")]
@@ -1187,6 +1260,15 @@ impl FakeBss {
     #[zbus(property)]
     fn frequency(&self) -> u16 {
         2412
+    }
+    #[zbus(property)]
+    async fn age(&self) -> u32 {
+        let pause = self.state.lock().unwrap().pause_bss_read.take();
+        if let Some((started, paused)) = pause {
+            let _ = started.send(());
+            let _ = paused.await;
+        }
+        self.age
     }
     #[zbus(property)]
     fn signal(&self) -> i16 {

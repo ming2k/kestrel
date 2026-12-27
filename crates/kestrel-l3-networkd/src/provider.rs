@@ -228,20 +228,14 @@ impl Inner {
         }
     }
 
-    async fn reload_and_reconfigure(&self, link: &InterfaceName) -> PortResult<()> {
-        let manager = self.manager().await?;
-        manager
+    // Reload itself reconfigures links matched by added, changed and removed
+    // .network files. A second ReconfigureLink restarts work in progress.
+    async fn reload(&self) -> PortResult<()> {
+        self.manager()
+            .await?
             .call_method("Reload", &())
             .await
             .map_err(dbus_error)?;
-        if let Some((ifindex, _)) = self.link(link).await? {
-            match manager.call_method("ReconfigureLink", &(ifindex,)).await {
-                Ok(_) => {}
-                // The link vanished between the lookup and the call.
-                Err(error) if is_no_such_link(&error) => {}
-                Err(error) => return Err(dbus_error(error)),
-            }
-        }
         Ok(())
     }
 
@@ -357,7 +351,7 @@ impl L3Provider for Networkd {
         if changed || pending.contains(link) {
             self.inner.bound_lock().remove(link);
             pending.insert(link.clone());
-            if let Err(error) = self.inner.reload_and_reconfigure(link).await {
+            if let Err(error) = self.inner.reload().await {
                 if let Err(cleanup) = tokio::task::spawn_blocking(move || remove_if_present(&path))
                     .await
                     .map_err(|e| PortError::Backend(e.to_string()))?
@@ -395,7 +389,7 @@ impl L3Provider for Networkd {
             .map_err(|e| io_error(&e))?;
         if removed || pending.contains(link) {
             pending.insert(link.clone());
-            self.inner.reload_and_reconfigure(link).await?;
+            self.inner.reload().await?;
             pending.remove(link);
         }
         Ok(())
@@ -430,20 +424,8 @@ impl L3Provider for Networkd {
         pending.extend(std::mem::take(&mut *self.inner.bound_lock()).into_keys());
         let swept: Vec<_> = pending.iter().cloned().collect();
         if !swept.is_empty() {
-            let manager = self.inner.manager().await?;
-            manager
-                .call_method("Reload", &())
-                .await
-                .map_err(dbus_error)?;
-            for link in &swept {
-                if let Some((ifindex, _)) = self.inner.link(link).await?
-                    && let Err(error) = manager.call_method("ReconfigureLink", &(ifindex,)).await
-                    && !is_no_such_link(&error)
-                {
-                    return Err(dbus_error(error));
-                }
-                pending.remove(link);
-            }
+            self.inner.reload().await?;
+            pending.clear();
         }
         Ok(swept)
     }

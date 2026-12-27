@@ -17,7 +17,7 @@ The workspace in `Cargo.toml` contains 15 members (14 crates under `crates/` plu
 | `kestrel-controller` | Application | Live radio coordinator, generic per-entity FIFO `Executor`, station/p2p/hotspot drivers, `SubnetAllocator`, startup/shutdown `sweep()`, and domain control handles (`StationControl`, `HotspotControl`, `P2pControl`, `RadioControl`). |
 | `kestrel-store` | Adapter (Storage) | Atomic profile, certificate, and persistent-group directories (`0600` files in `0700` dirs), `state.toml`, and the `systemd-creds` secret store. |
 | `kestrel-wlan-wpa` | Adapter (L2/P2P/AP) | `wpa_supplicant` D-Bus adapter (`fi.w1.wpa_supplicant1`) for station, P2P, and SoftAP, plus a test fake. |
-| `kestrel-l3-networkd` | Adapter (L3) | `systemd-networkd` adapter (`org.freedesktop.network1`): writes `/run/systemd/network/10-kestrel-<link>.network`, invokes `Reload`/`ReconfigureLink`/`Describe`. |
+| `kestrel-l3-networkd` | Adapter (L3) | `systemd-networkd` adapter (`org.freedesktop.network1`): writes `/run/systemd/network/10-kestrel-<link>.network`, applies changed units with `Reload` and verifies state via `Describe`. |
 | `kestrel-api` | Northbound API | `com.hihusky.Kestrel` D-Bus server (`server` feature: `ObjectManager`, polkit, agent bridge) and typed client (`client` feature, default). |
 | `kestrel-daemon` | Composition Root | `kestrel-daemon` binary: settings loading, `systemd-logind` sleep listener, `/sys/class/rfkill` watcher, backend wiring, `sd_notify`. |
 | `kestrel-cli` | Client | `kestrel` binary: task-oriented CLI consuming `kestrel-api::client`. |
@@ -38,7 +38,23 @@ The workspace in `Cargo.toml` contains 15 members (14 crates under `crates/` plu
 
 ---
 
-## 3. Extension Points
+## 3. Station responsibilities
+
+- The station machine owns target selection and retry policy. Its `scan`
+  module owns full results, freshness and the in-memory resume hint.
+- The controller's `radio/requests.rs` validates requests.
+  `radio/devices.rs` routes events by device and operation ID.
+  `radio/progress.rs` projects deadlines for display and logs elapsed time.
+  `station.rs` performs ordered work outside the coordinator loop.
+- The WPA adapter translates untagged signals using D-Bus wire order.
+  The catalog and store own credential presence and transactional changes.
+  The networkd adapter applies changed files and observes link readiness.
+- The API projects state and exposes target-specific live reads. The CLI
+  owns interaction deadlines, display, prompts and exit codes. The rationale
+  is in [ADR 0018](../adr/0018-station-discovery-and-progress.md) and
+  [ADR 0019](../adr/0019-station-io.md).
+
+## 4. Extension Points
 
 - **Wireless capabilities** use the existing station, P2P and AP ports. Keep D-Bus behavior in `kestrel-wlan-wpa` and test it with `FakeWpa`. See [ADR 0016](../adr/0016-wireless-provider.md).
 - **New profile or metadata kind**: Add a `kestrel-ports` store trait and a `kestrel-store` implementation, then extend `kestrel-catalog` and the D-Bus server. The certificate and persistent-group stores are the worked examples.

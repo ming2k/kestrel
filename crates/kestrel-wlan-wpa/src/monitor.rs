@@ -20,7 +20,7 @@ use kestrel_model::{InterfaceName, MacAddress, P2pRole, Secret, Ssid};
 use kestrel_ports::PortResult;
 use kestrel_ports::ap::ApEvent;
 use kestrel_ports::p2p::{P2pEvent, RequestedMethod};
-use kestrel_ports::wlan::WlanEvent;
+use kestrel_ports::wlan::{AssociationId, WlanEvent};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 use zbus::message::Type;
@@ -161,6 +161,13 @@ pub(crate) async fn start(
                 return;
             };
             let wpa = WpaSupplicant { inner };
+            #[cfg(feature = "testkit")]
+            {
+                let resume = wpa.lock().resume_signals.take();
+                if let Some(resume) = resume {
+                    let _ = resume.await;
+                }
+            }
             match message {
                 Ok(message) => dispatch(&wpa, &message).await,
                 Err(error) => tracing::warn!(%error, "malformed wpa_supplicant signal"),
@@ -230,7 +237,7 @@ async fn dispatch(wpa: &WpaSupplicant, message: &zbus::Message) {
             if let Ok(changed) = body.deserialize::<Dict>()
                 && (changed.contains_key("State") || changed.contains_key("CurrentBSS"))
             {
-                wpa.refresh_link(&path).await;
+                wpa.refresh_link(&path, Some(message.recv_position())).await;
             }
         }
         // Standard D-Bus `org.freedesktop.DBus.Properties.PropertiesChanged(s, a{sv}, as)`
@@ -241,22 +248,27 @@ async fn dispatch(wpa: &WpaSupplicant, message: &zbus::Message) {
                 && changed_interface == INTERFACE
                 && (changed.contains_key("State") || changed.contains_key("CurrentBSS"))
             {
-                wpa.refresh_link(&path).await;
+                wpa.refresh_link(&path, Some(message.recv_position())).await;
             }
         }
         (INTERFACE, "ScanDone") => {
             let success = body.deserialize::<bool>().unwrap_or(false);
-            scan_done(wpa, &path, success).await;
+            if let Some(device) = station(wpa, &path) {
+                wpa.scan_done(&path, device, message.recv_position(), success)
+                    .await;
+            }
         }
         (INTERFACE, "PskMismatch") => {
-            if let Some(device) = station(wpa, &path) {
+            if let Some((device, id)) = association(wpa, &path, message.recv_position()) {
                 tracing::info!(%device, "wpa_supplicant reported a PSK mismatch");
-                wpa.inner.events.publish(&WlanEvent::AuthFailed { device });
+                wpa.inner
+                    .events
+                    .publish(&WlanEvent::AuthFailed { device, id });
             }
         }
         (INTERFACE, "EAP") => {
             if let Ok((status, parameter)) = body.deserialize::<(String, String)>()
-                && let Some(device) = station(wpa, &path)
+                && let Some((device, id)) = association(wpa, &path, message.recv_position())
             {
                 let param_lower = parameter.to_ascii_lowercase();
                 let cert_ok =
@@ -265,7 +277,9 @@ async fn dispatch(wpa: &WpaSupplicant, message: &zbus::Message) {
                     || (status == "remote certificate verification" && !cert_ok);
                 if failed {
                     tracing::info!(%device, %status, %parameter, "wpa_supplicant reported 802.1X failure");
-                    wpa.inner.events.publish(&WlanEvent::AuthFailed { device });
+                    wpa.inner
+                        .events
+                        .publish(&WlanEvent::AuthFailed { device, id });
                 }
             }
         }
@@ -316,6 +330,17 @@ fn station(wpa: &WpaSupplicant, path: &OwnedObjectPath) -> Option<InterfaceName>
     }
 }
 
+fn association(
+    wpa: &WpaSupplicant,
+    path: &OwnedObjectPath,
+    position: zbus::message::Sequence,
+) -> Option<(InterfaceName, AssociationId)> {
+    let state = wpa.lock();
+    let (after, id) = state.associations.get(path)?;
+    let iface = state.interfaces.get(path)?;
+    (position > *after && iface.role == Role::Station).then(|| (iface.ifname.clone(), *id))
+}
+
 /// The device a P2P signal belongs to: the station itself, the parent of
 /// a `p2p-dev-*` interface, or the parent of a group interface.
 fn p2p_owner(wpa: &WpaSupplicant, path: &OwnedObjectPath) -> Option<InterfaceName> {
@@ -326,20 +351,6 @@ fn p2p_owner(wpa: &WpaSupplicant, path: &OwnedObjectPath) -> Option<InterfaceNam
             state.resolve_station(parent, &iface.ifname)
         }
     })
-}
-
-async fn scan_done(wpa: &WpaSupplicant, path: &OwnedObjectPath, success: bool) {
-    let Some(device) = station(wpa, path) else {
-        return;
-    };
-    let result = if success {
-        wpa.scan_results(path).await
-    } else {
-        Err(kestrel_ports::PortError::Backend("scan failed".to_owned()))
-    };
-    wpa.inner
-        .events
-        .publish(&WlanEvent::ScanFinished { device, result });
 }
 
 fn dict_str(dict: &Dict, key: &str) -> Option<String> {
@@ -515,11 +526,16 @@ async fn p2p_signal(
                 return;
             };
             let reused_station = previous == Role::Station;
+            if reused_station {
+                let mut state = wpa.lock();
+                state.associations.remove(&group_path);
+                state.scans.remove(&group_path);
+                state.links.remove(&group_if);
+            }
             wpa.lock()
                 .known_groups
                 .insert(group_path, (group_if.clone(), reused_station));
             if reused_station {
-                wpa.lock().links.remove(&group_if);
                 wpa.inner
                     .events
                     .publish(&WlanEvent::DeviceRemoved(group_if.clone()));

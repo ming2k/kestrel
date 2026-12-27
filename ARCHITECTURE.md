@@ -73,9 +73,12 @@ Disabled ─enable→ Idle ─select/user→ Associating ─link up→ Configuri
 - Autoconnect ranks candidates by priority, then visible before hidden,
   then security strength, then signal, then recency (deterministic ties).
 - A wrong password marks the profile `needs-secrets` and asks the agent
-  once; there is no blind retry loop. Transient failures back off
-  exponentially. After three, the profile cools down and the next candidate
-  is tried.
+  once. Explicit submissions can confirm an existing secret without
+  rewriting it. Each profile has a retry budget. Automatic joins can give
+  another visible candidate a turn after a transient failure. Explicit
+  joins stay on target through retry waits. See the
+  [station rules](docs/reference/state-model.md) and
+  [ADR 0018](docs/adr/0018-station-discovery-and-progress.md).
 - A user disconnect holds autoconnect until an explicit connect.
 - A dropped link gets a grace period for the backend to roam before L3 is
   released.
@@ -153,7 +156,7 @@ its tag:
 
 | Backend | Tag | Sweep removes |
 |---|---|---|
-| networkd | unit file `10-kestrel-<link>.network` in `/run/systemd/network` | every such unit, then `Reload` + `ReconfigureLink` |
+| networkd | unit file `10-kestrel-<link>.network` in `/run/systemd/network` | every such unit, then one `Reload` for changed files |
 | wpa_supplicant | network block `id_str=kestrel` | every tagged block (station and AP); every P2P group interface; every persistent group; every `blob://kestrel-*` |
 
 The controller sweeps before starting any machine, and again after releasing
@@ -195,7 +198,8 @@ against the real networkd.
   on the bus. On suspend (`true`), active P2P sessions close and stations
   release L3 and L2 into `Disabled` while preserving `autoconnect_held`. On
   resume (`false`), stations clear pre-sleep failure cooldowns and stale scan
-  caches, then immediately scan and autoconnect.
+  caches. An eligible previous channel gets one short probe before full
+  discovery. Only complete scans refresh the public results list.
 - The host delivers native sleep notifications to the supplicant once
   per sleep operation. Kestrel owns the discovery state and expects a
   fresh search after wake. See [ADR 0017](docs/adr/0017-supplicant-sleep-notifications.md).
@@ -223,7 +227,7 @@ dropped when its owner leaves the bus. Errors have stable names. `kestrel-api`
 defaults to its lightweight `client` feature (including reusable
 `resolve_device` and `select_device` helpers) for Rust
 compositors and CLI consumers; the `server` feature builds the D-Bus object
-server for `kestrel-daemon`. See [docs/dbus-api.md](docs/dbus-api.md) and
+server for `kestrel-daemon`. See [docs/reference/dbus-api.md](docs/reference/dbus-api.md) and
 [docs/adr/](docs/adr/README.md).
 
 ## System integration
@@ -273,4 +277,4 @@ New workflows reuse the same parts:
 | adapters | the production adapter against a fake daemon on a private `dbus-daemon`; networkd parsing against JSON captured from systemd 261 |
 | API | real server, typed client, and a client-side agent on a private bus |
 | e2e | `kestrel-daemon`, `kestrel`, the **real systemd-networkd**, and a fake `wpa_supplicant` in an unprivileged namespace: DHCP leases, GO and client P2P, crash sweep, and clean shutdown |
-| hardware | [docs/hardware-validation.md](docs/hardware-validation.md), run by a person |
+| hardware | [docs/dev/guides/hardware-validation.md](docs/dev/guides/hardware-validation.md), run by a person |

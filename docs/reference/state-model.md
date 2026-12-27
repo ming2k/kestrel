@@ -18,11 +18,18 @@ D-Bus `Device.State` strings: `disabled`, `idle`, `associating`, `configuring-l3
 ### Key Rules
 
 - **Autoconnect ranking**: Candidates are ranked deterministically by profile `priority`, then visible before hidden, then security strength, then signal strength, then recency (`last_connected`).
-- **Wrong passphrase (`auth-failed`)**: Marks the profile `needs-secrets` and prompts the registered agent once; there is no blind retry loop.
-- **Transient failures**: Back off exponentially. After three consecutive failures, the profile enters cooldown and the next candidate is tried. See [Stable Failure Codes](failures-and-errors.md#1-stable-failure-codes-failurereason).
-- **User disconnect**: Sets `AutoconnectEnabled = false` until an explicit `Connect` or `SetAutoconnect(true)`.
-- **Roaming grace**: When a connected link drops, `[timeouts].link_grace` lets the L2 backend roam to another BSS before Kestrel releases L3.
-- **Suspend / rfkill**: System suspend (`PrepareForSleep(true)`) or hardware rfkill transitions active stations into `Disabled` while preserving `AutoconnectEnabled`. Resume clears pre-sleep cooldowns and stale scan caches, triggering an immediate scan and autoconnect.
+- An authentication failure marks the profile as needing credentials and requests an agent once. Confirming even the same passphrase releases the prompt. Updating it during association restarts that attempt. A working connection stays up.
+- A transient failure starts exponential backoff, normally 2 and 4 seconds. Each profile has its own budget of three attempts and a five-minute cooldown. See [stable failure codes](failures-and-errors.md#1-stable-failure-codes-failurereason).
+- An automatic join can switch to a visible, eligible profile that has not had a turn. The first non-enterprise automatic association checks for another option after 12 seconds. Without one, the normal association deadline still applies. Enterprise and explicit joins keep the normal deadline.
+- A user join takes ownership of its target through retries. A successful join returns control to normal policy. Disconnect holds autoconnect. Explicit connect, re-enabling, or adding or materially changing a profile can release the hold.
+- When a connected link drops, `[timeouts].link_grace` lets the L2 backend roam to another BSS before Kestrel releases L3.
+
+### Discovery and resume
+
+1. A successful full scan is eligible for selection for 30 seconds. Failed refreshes invalidate selection but retain rows for inspection. Unsolicited results can update known measurements without advancing the full scan generation.
+2. A station with eligible hidden profiles only can join directly. With a mix of profiles the station first checks visible candidates. When no match is found, background scanning backs off from 10 seconds to 5 minutes. An explicit scan resets this delay. With all candidates cooling down the station waits for eligibility.
+3. Suspend and hardware rfkill release the link and clear stale results. A held autoconnect stays held. On wake, the station can probe the last channel of an eligible visible network for up to 3 seconds. A higher priority candidate, a miss, a failed probe or an explicit list request causes full discovery. A probe hit alone leaves the public list empty until a full scan.
+4. The controller uses monotonic deadlines. The timestamps on the [D-Bus device](dbus-api.md) are wall-clock estimates for display.
 
 ---
 

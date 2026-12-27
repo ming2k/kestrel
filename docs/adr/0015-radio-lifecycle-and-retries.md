@@ -52,5 +52,5 @@ file replacements can still require recovery.
 Machine tests replay inputs and check commands and held resources.
 Controller tests delay replies, recycle interface names and reorder callbacks.
 Private-bus tests inject adapter errors and check both operation counts and
-observable state. See [hardware validation](../hardware-validation.md) for
+observable state. See [hardware validation](../dev/guides/hardware-validation.md) for
 the remaining radio and service checks.

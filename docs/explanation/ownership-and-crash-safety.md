@@ -12,7 +12,7 @@ Instead, every resource Kestrel creates carries a **self-describing ownership ta
 
 | Backend | Ownership Tag | What `sweep()` Removes |
 | :--- | :--- | :--- |
-| `systemd-networkd` | Unit filename `10-kestrel-<link>.network` in `/run/systemd/network` | Every matching unit, followed by `Reload` and `ReconfigureLink`. |
+| `systemd-networkd` | Unit filename `10-kestrel-<link>.network` in `/run/systemd/network` | Every matching unit, followed by one `Reload` for the batch. |
 | `wpa_supplicant` | Network block `id_str="kestrel"`, `blob://kestrel-*` blobs, P2P groups | Every tagged station/AP network block, every `blob://kestrel-*` 802.1X blob, every active P2P group interface, and `wpa_supplicant`'s internal persistent-group table. |
 
 ---

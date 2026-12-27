@@ -83,7 +83,7 @@ impl Profile {
         self.profile.id.to_string()
     }
 
-    /// All settings (see the settings table in `docs/dbus-api.md`). Never
+    /// All settings (see the settings table in `docs/reference/dbus-api.md`). Never
     /// contains a secret.
     #[zbus(property)]
     fn settings(&self) -> ProfileSettings {

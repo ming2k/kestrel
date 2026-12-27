@@ -24,6 +24,7 @@ impl Drop for Bus {
 #[derive(Default, Clone)]
 struct Manager {
     calls: Arc<AtomicUsize>,
+    reconfigures: Arc<AtomicUsize>,
     reject: Arc<AtomicBool>,
 }
 
@@ -38,10 +39,21 @@ impl Manager {
     }
 
     fn get_link_by_name(&self, name: &str) -> fdo::Result<(i32, OwnedObjectPath)> {
-        Err(fdo::Error::UnknownObject(format!(
-            "No link {name} after {} reloads",
-            self.calls.load(Ordering::SeqCst)
-        )))
+        if name != "wlan0" {
+            return Err(fdo::Error::UnknownObject(format!(
+                "no {name} after {} reloads",
+                self.calls.load(Ordering::SeqCst)
+            )));
+        }
+        Ok((
+            7,
+            OwnedObjectPath::try_from("/org/freedesktop/network1/link/_37").unwrap(),
+        ))
+    }
+
+    fn reconfigure_link(&self, index: i32) {
+        assert_eq!(index, 7);
+        self.reconfigures.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -119,4 +131,5 @@ async fn repeated_binds_repair_drift_and_failed_cleanup_retries_reload() {
     std::fs::remove_dir(blocked).unwrap();
     assert_eq!(provider.sweep().await.unwrap(), [link]);
     assert_eq!(manager.calls.load(Ordering::SeqCst), 8);
+    assert_eq!(manager.reconfigures.load(Ordering::SeqCst), 0);
 }

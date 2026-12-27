@@ -3,8 +3,8 @@
 //! systemd-networkd as Kestrel's L3 provider.
 //!
 //! Kestrel never configures IP itself. For each bound link, this adapter
-//! writes a runtime `.network` unit and asks networkd to reload and
-//! reconfigure that link. Readiness, addresses, and DHCP leases are read
+//! writes a runtime `.network` unit. Reloading applies changes to matching
+//! links. Readiness, addresses, and DHCP leases are read
 //! back from networkd's `Describe()` JSON. DNS learned on the link flows to
 //! systemd-resolved through networkd, as on any networkd system.
 //!

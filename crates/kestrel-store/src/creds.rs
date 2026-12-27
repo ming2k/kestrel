@@ -230,36 +230,25 @@ impl SecretStore for SystemdCredsStore {
         }
     }
 
+    async fn contains(&self, key: SecretKey) -> PortResult<bool> {
+        match tokio::fs::symlink_metadata(self.file_for(key)).await {
+            Ok(meta) if !meta.is_file() => Err(PortError::Backend(
+                "credential path is not a regular file".into(),
+            )),
+            Ok(meta) if meta.len() > MAX_CRED_FILE_BYTES => Err(PortError::Backend(
+                "credential file exceeds maximum size".into(),
+            )),
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(PortError::Backend(error.to_string())),
+        }
+    }
+
     async fn get(&self, key: SecretKey) -> PortResult<Option<ProfileSecrets>> {
-        let path = self.file_for(key);
-        let check_path = path.clone();
-        let exists =
-            tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&check_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "credential path is not a regular file",
-                        ));
-                    }
-                    if meta.len() > MAX_CRED_FILE_BYTES {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "credential file exceeds maximum size",
-                        ));
-                    }
-                    Ok(true)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error),
-            })
-            .await
-            .map_err(|e| PortError::Backend(e.to_string()))?
-            .map_err(|e| PortError::Backend(e.to_string()))?;
-        if !exists {
+        if !self.contains(key).await? {
             return Ok(None);
         }
-
+        let path = self.file_for(key);
         let child = self
             .command("decrypt", key)
             .arg(&path)
@@ -404,6 +393,25 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[tokio::test]
+    async fn presence_check_does_not_unseal_or_follow_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SystemdCredsStore::new(tmp.path(), CredsScope::User)
+            .with_binary(tmp.path().join("absent-creds"));
+        let key = SecretKey::Profile(ProfileId::generate());
+        let path = store.file_for(key);
+        assert!(!store.contains(key).await.unwrap());
+        std::fs::write(&path, b"opaque").unwrap();
+        assert!(store.contains(key).await.unwrap());
+        assert!(matches!(
+            store.get(key).await,
+            Err(PortError::Unavailable(_))
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("other", &path).unwrap();
+        assert!(store.contains(key).await.is_err());
     }
 
     #[tokio::test]

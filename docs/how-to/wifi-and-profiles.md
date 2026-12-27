@@ -19,10 +19,11 @@ kestrel status wlp0s20f3
 kestrel status wlp0s20f3 -w
 ```
 
-Trigger an active scan, or display the cached scan results without rescanning (`--cached`). Pass `-a` / `--all` to show every individual BSS instead of the strongest BSS per SSID:
+Use `--watch` for a quick first look. It shows cached results, starts a full scan and follows changes until Ctrl-C. Use `--cached` to skip radio activity. A plain scan waits for fresh results. Add `--all` to see individual access points within each SSID and security group.
 
 ```sh
 kestrel scan
+kestrel scan --watch
 kestrel scan --cached --all
 ```
 
@@ -33,13 +34,17 @@ kestrel scan --cached --all
 `kestrel connect <target>` handles both saved networks and new SSIDs:
 
 - If `<target>` matches a unique saved network (by UUID, 8+ character prefix, name, or SSID), Kestrel connects to it directly.
-- Otherwise, Kestrel treats `<target>` as a new SSID, scans to infer the security mode, prompts for a passphrase (without echoing it), saves the network, connects, and waits up to 30 seconds for `connected`:
+- Otherwise, Kestrel treats `<target>` as a new SSID, uses recent results or scans to infer the security mode, prompts for a passphrase (without echoing it), saves the network, connects, and waits up to 30 seconds for `connected`:
 
 ```sh
 kestrel connect "HomeWiFi"
 ```
 
-Useful options:
+If security modes conflict, inspect `kestrel scan --all` and choose the expected `--security` explicitly. After a password rejection, try `kestrel connect "HomeWiFi" --ask-secret`.
+
+Progress shows association, IP configuration and any retry. The default 30 seconds covers discovery and the connection wait, excluding password entry. A timeout or Ctrl-C can leave a submitted join running. Check `kestrel status` or use `kestrel disconnect` to stop it.
+
+### Connection options
 
 - **Hidden network**: pass `--hidden` and specify `--security` explicitly (`open`, `owe`, `wpa-personal`, or `wpa3-personal`):
 

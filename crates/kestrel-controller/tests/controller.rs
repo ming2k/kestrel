@@ -21,6 +21,7 @@ use kestrel_ports::PortError;
 use kestrel_ports::agent::{Agent, PeerRequest, PinDisplay, SecretRequest};
 use kestrel_ports::l3::{DhcpLease, L3Intent, L3Phase, L3Status};
 use kestrel_ports::p2p::{P2pEvent, RequestedMethod};
+use kestrel_ports::wlan::{ScanId, WlanEvent};
 use kestrel_testkit::{
     FakeL3, FakeWlan, MemoryCerts, MemoryP2pGroups, MemoryProfiles, MemorySecrets, MemoryState,
     WlanCall,
@@ -166,6 +167,147 @@ impl Agent for TestAgent {
 // ---------------------------------------------------------------------------
 // Station
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn wake_probes_the_previous_channel_but_a_miss_refreshes_the_full_list() {
+    let profile = home();
+    let id = profile.id;
+    let env = start_with(vec![profile], |wlan, _, secrets| {
+        wlan.set_visible(vec![bss("home")]);
+        secrets.insert(id, "correct horse battery staple");
+    })
+    .await;
+    wait_connected(&env).await;
+    let first = env.handle.device(&env.wlan0).await.unwrap();
+    assert_eq!(first.station.scan_generation, 1);
+    for frequency in [2412, 5180] {
+        env.handle.radio().set_suspended(true).await.unwrap();
+        let mut ap = bss("home");
+        ap.frequency = frequency;
+        env.wlan.set_visible(vec![ap]);
+        env.handle.radio().set_suspended(false).await.unwrap();
+        wait_connected(&env).await;
+        let snap = env.handle.device(&env.wlan0).await.unwrap();
+        assert_eq!(snap.frequency, Some(frequency));
+        assert_eq!(snap.station.signal, Some(-50));
+        if frequency == 2412 {
+            assert_eq!(snap.scan_results, []);
+            assert_eq!(snap.station.last_scan_time, 0);
+            assert_eq!(snap.station.scan_generation, 1);
+            // An unsolicited measurement can update the current link but
+            // must not populate the scan list or acknowledge a full scan.
+            let mut measurement = bss("home");
+            measurement.signal = -32;
+            let mut events = env.handle.subscribe();
+            for id in [Some(ScanId(u64::MAX)), None] {
+                env.wlan.emit(&WlanEvent::ScanFinished {
+                    device: env.wlan0.clone(),
+                    id,
+                    result: Ok(vec![measurement.clone()]),
+                });
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let ControllerEvent::DeviceChanged(device) = events.recv().await.unwrap()
+                        && device.station.signal == Some(-32)
+                    {
+                        assert_eq!(device.station.scan_generation, 1);
+                        assert_eq!(device.scan_results, []);
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            assert_eq!(snap.scan_results.len(), 1);
+            assert!(snap.station.last_scan_time > 0);
+            assert_eq!(snap.station.scan_generation, 2);
+        }
+    }
+    let scans: Vec<_> = env
+        .wlan
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            WlanCall::StartScan(_) => Some(None),
+            WlanCall::StartScanFrequency(_, f) => Some(Some(f)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(scans, [None, Some(2412), Some(2412), None]);
+    env.controller.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_old_password_cannot_reject_or_complete_a_new_association() {
+    use kestrel_ports::wlan::LinkStatus;
+
+    let profile = home();
+    let id = profile.id;
+    let env = start_with(vec![profile.clone()], |wlan, _, secrets| {
+        wlan.set_visible(vec![bss("home")]);
+        wlan.set_auto_associate(false);
+        secrets.insert(id, "old-password");
+    })
+    .await;
+    let device = &env.wlan0;
+    let station = env.handle.station();
+    eventually("first association", || async {
+        env.wlan.association_id(device).is_some()
+    })
+    .await;
+    let first = env.wlan.association_id(device).unwrap();
+    let secret = ProfileSecrets::from_passphrase(Secret::new("replacement"));
+    env.catalog
+        .update_profile(profile, SecretUpdate::Set(secret))
+        .await
+        .unwrap();
+    station.connect(device, id).await.unwrap();
+    eventually("replacement association", || async {
+        env.wlan
+            .association_id(device)
+            .is_some_and(|current| current != first)
+    })
+    .await;
+    let second = env.wlan.association_id(device).unwrap();
+    env.wlan.emit(&WlanEvent::AuthFailed {
+        device: device.clone(),
+        id: first,
+    });
+    let link = |token| WlanEvent::Link {
+        device: device.clone(),
+        id: Some(token),
+        status: LinkStatus::Connected {
+            ssid: Ssid::new("home").unwrap(),
+            bssid: Some(bss("home").bssid),
+        },
+    };
+    env.wlan.emit(&link(first));
+    // A new failure on the correct token acts as a barrier for both
+    // obsolete events. If either were accepted we would not see a retry.
+    env.wlan.emit(&WlanEvent::ConnectFailed {
+        device: device.clone(),
+        id: second,
+        error: PortError::Timeout("second attempt".into()),
+    });
+    eventually("retry after the new failure", || async {
+        station_state(&env).await == "waiting"
+    })
+    .await;
+    let live = station.connection_status(device, id).await.unwrap();
+    assert!(!live.needs_secrets);
+    assert!(matches!(live.failure, Some(FailureReason::Timeout(_))));
+    assert!(
+        station
+            .connection_status(device, home().id)
+            .await
+            .unwrap()
+            .failure
+            .is_none()
+    );
+    env.controller.shutdown().await;
+}
 
 #[tokio::test]
 async fn autoconnects_and_delegates_l3_to_the_provider() {

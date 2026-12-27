@@ -8,7 +8,7 @@ Wireless daemons on desktop and laptop systems must survive sleep/resume cycles,
 
 `kestrel-daemon` subscribes to `org.freedesktop.login1.Manager.PrepareForSleep` on the D-Bus system bus:
 - **Before sleep (`true`)**: Active P2P sessions close cleanly, and stations release L3 and L2 into `Disabled` while preserving `autoconnect_held`.
-- **On resume (`false`)**: Stations clear pre-sleep failure cooldowns and stale scan caches, then immediately trigger a scan and autoconnect so connectivity recovers without waiting for stale backoff timers.
+- **On resume (`false`)**: Stations clear pre-sleep cooldowns and stale scan caches. When autoconnect is enabled, a known eligible channel gets one short probe. A miss triggers full discovery. The channel hint exists only in memory. See [discovery and resume](../reference/state-model.md#discovery-and-resume).
 
 ---
 

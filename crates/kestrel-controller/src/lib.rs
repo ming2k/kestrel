@@ -31,6 +31,7 @@ pub use config::{
 };
 pub use control::{ControllerHandle, HotspotControl, P2pControl, RadioControl, StationControl};
 pub use error::ControllerError;
+pub use kestrel_machines::station::ConnectionStatus;
 pub use kestrel_model::SessionId;
 pub use radio::{Controller, ControllerPorts};
 pub use snapshot::{

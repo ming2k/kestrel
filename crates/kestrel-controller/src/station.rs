@@ -17,7 +17,7 @@ use kestrel_model::{
 use kestrel_ports::PortError;
 use kestrel_ports::agent::{Agent, SecretRequest};
 use kestrel_ports::l3::{L3Intent, L3Provider};
-use kestrel_ports::wlan::{ConnectRequest, EnterpriseConnect, WlanProvider};
+use kestrel_ports::wlan::{AssociationId, ConnectRequest, EnterpriseConnect, ScanId, WlanProvider};
 use tokio::sync::mpsc;
 
 use crate::l3;
@@ -27,9 +27,12 @@ use crate::radio::Msg;
 pub(crate) enum StationJob {
     Scan {
         device: InterfaceName,
+        id: ScanId,
+        frequency: Option<u32>,
     },
     Associate {
         device: InterfaceName,
+        id: AssociationId,
         profile: Box<WifiProfile>,
         bssid: Option<MacAddress>,
     },
@@ -69,25 +72,41 @@ fn fail(
 }
 
 pub(crate) async fn execute_job(ctx: &StationExecContext, job: StationJob, scope: &Weak<()>) {
+    // A request can expire while waiting behind other work on this radio.
+    // Cleanup still owns resources acquired by an earlier request.
+    if scope.strong_count() == 0
+        && !matches!(
+            job,
+            StationJob::Disassociate { .. } | StationJob::UnbindL3 { .. }
+        )
+    {
+        return;
+    }
     match job {
-        StationJob::Scan { device } => {
-            if let Err(error) = ctx.wlan.start_scan(&device).await {
-                tracing::warn!(%device, %error, "scan request failed");
-                fail(
-                    scope,
-                    &ctx.tx,
-                    &device,
-                    StationCommandKind::Scan,
-                    error.into(),
-                );
+        StationJob::Scan {
+            device,
+            id,
+            frequency,
+        } => {
+            if let Err(error) = ctx.wlan.start_scan(&device, id, frequency).await {
+                let command = if frequency.is_some() {
+                    StationCommandKind::ScanFrequency
+                } else {
+                    StationCommandKind::Scan
+                };
+                tracing::warn!(%device, ?frequency, %error, "scan request failed");
+                fail(scope, &ctx.tx, &device, command, error.into());
             }
         }
         StationJob::Associate {
             device,
+            id,
             profile,
             bssid,
         } => {
-            if let Err((command, reason)) = associate(ctx, &device, *profile, bssid).await {
+            if let Err((command, reason)) =
+                associate(ctx, &device, id, *profile, bssid, scope).await
+            {
                 fail(scope, &ctx.tx, &device, command, reason);
             }
         }
@@ -125,16 +144,23 @@ pub(crate) async fn execute_job(ctx: &StationExecContext, job: StationJob, scope
 async fn associate(
     ctx: &StationExecContext,
     device: &InterfaceName,
+    id: AssociationId,
     profile: WifiProfile,
     bssid: Option<MacAddress>,
+    scope: &Weak<()>,
 ) -> Result<(), (StationCommandKind, FailureReason)> {
     let secrets = load_station_secrets(&ctx.catalog, &profile)
         .await
         .map_err(|reason| (StationCommandKind::Associate, reason))?;
+    // Secret unsealing may have outlived the association request.
+    if scope.strong_count() == 0 {
+        return Ok(());
+    }
     let enterprise = resolve_enterprise(&ctx.catalog, &profile)
         .map_err(|reason| (StationCommandKind::Associate, reason))?;
 
     let request = ConnectRequest {
+        id,
         ssid: profile.ssid.clone(),
         security: profile.security,
         secrets,
@@ -212,14 +238,13 @@ pub(crate) fn plan_job(
     device: &InterfaceName,
     command: &StationCommand,
     scope: &Weak<()>,
+    association_id: Option<AssociationId>,
 ) -> Option<StationJob> {
     match command {
-        StationCommand::Scan => Some(StationJob::Scan {
-            device: device.clone(),
-        }),
         StationCommand::Associate { profile, bssid } => {
             if let Ok(profile) = catalog.profile(*profile) {
                 Some(StationJob::Associate {
+                    id: association_id.expect("new association owns an ID"),
                     device: device.clone(),
                     profile: Box::new(profile),
                     bssid: *bssid,
@@ -284,7 +309,10 @@ pub(crate) fn plan_job(
             });
             None
         }
-        StationCommand::RequestSecrets { .. } | StationCommand::RecordConnected { .. } => {
+        StationCommand::Scan
+        | StationCommand::ScanFrequency(_)
+        | StationCommand::RequestSecrets { .. }
+        | StationCommand::RecordConnected { .. } => {
             unreachable!("handled directly by coordinator")
         }
     }
@@ -355,7 +383,9 @@ pub(crate) fn log_transition(
     before: &StationSnapshot,
     after: &StationSnapshot,
 ) {
-    let Some(id) = after.state.profile().or(before.state.profile()) else {
+    // A failed attempt may immediately start a different profile. Both
+    // failures and disconnects belong to the profile we just left.
+    let Some(id) = before.state.profile().or(after.state.profile()) else {
         return;
     };
     let Ok(profile) = catalog.profile(id) else {
@@ -387,5 +417,79 @@ pub(crate) fn log_transition(
             outcome = "disconnected",
             "station disconnected"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kestrel_catalog::CatalogStores;
+    use kestrel_model::{Ipv6Mode, ProfileSecurity, Ssid};
+    use kestrel_testkit::{
+        FakeL3, FakeWlan, MemoryCerts, MemoryP2pGroups, MemoryProfiles, MemorySecrets, WlanCall,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_station_jobs_only_run_cleanup() {
+        let wlan = FakeWlan::new();
+        let l3 = FakeL3::new();
+        let device = wlan.add_device("wlan0");
+        let catalog = Catalog::open(CatalogStores {
+            profiles: Arc::new(MemoryProfiles::default()),
+            secrets: Arc::new(MemorySecrets::default()),
+            certs: Arc::new(MemoryCerts::default()),
+            p2p_groups: Arc::new(MemoryP2pGroups::default()),
+        })
+        .await
+        .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ctx = StationExecContext {
+            wlan: Arc::new(wlan.clone()),
+            l3: Arc::new(l3.clone()),
+            catalog,
+            tx,
+        };
+        let expired = Weak::new();
+        for job in [
+            StationJob::Scan {
+                device: device.clone(),
+                id: ScanId(1),
+                frequency: None,
+            },
+            StationJob::Scan {
+                device: device.clone(),
+                id: ScanId(1),
+                frequency: Some(2412),
+            },
+            StationJob::Associate {
+                device: device.clone(),
+                id: AssociationId(1),
+                profile: Box::new(WifiProfile::new(
+                    Ssid::new("cafe").unwrap(),
+                    ProfileSecurity::Open,
+                )),
+                bssid: None,
+            },
+            StationJob::BindL3 {
+                device: device.clone(),
+                intent: L3Intent::DhcpClient {
+                    ipv6: Ipv6Mode::Auto,
+                    anonymize: false,
+                    required_for_online: true,
+                },
+            },
+            StationJob::UnbindL3 {
+                device: device.clone(),
+            },
+            StationJob::Disassociate {
+                device: device.clone(),
+            },
+        ] {
+            execute_job(&ctx, job, &expired).await;
+        }
+        assert_eq!(l3.history(), [(device.clone(), None)]);
+        assert_eq!(wlan.calls(), [WlanCall::Disconnect(device)]);
+        assert!(rx.try_recv().is_err());
     }
 }

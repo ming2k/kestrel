@@ -32,3 +32,7 @@ pub use wifi::{Bss, OnlineState, ProfileSecurity, Security, Ssid};
 
 pub use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 pub use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+/// Maximum age of a successful full scan for candidate and security selection.
+/// Older results may still be presented as a labelled, cached list.
+pub const SCAN_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);

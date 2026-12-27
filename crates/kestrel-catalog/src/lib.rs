@@ -246,8 +246,14 @@ impl Catalog {
 
     /// Whether credentials are stored for `id`.
     pub async fn has_secret(&self, id: ProfileId) -> Result<bool, CatalogError> {
-        match self.inner.stores.secrets.get(SecretKey::Profile(id)).await {
-            Ok(secret) => Ok(secret.is_some_and(|s| !s.is_empty())),
+        match self
+            .inner
+            .stores
+            .secrets
+            .contains(SecretKey::Profile(id))
+            .await
+        {
+            Ok(present) => Ok(present),
             Err(PortError::CorruptSecret(_)) => Ok(false),
             Err(error) => Err(CatalogError::Storage(error)),
         }
@@ -512,14 +518,22 @@ impl Catalog {
             self.previous_secret(key).await?
         };
 
-        match &secrets {
-            SecretUpdate::Set(value) if previous_secret.as_ref() == Some(value) => {
-                secrets = SecretUpdate::Keep;
-            }
-            SecretUpdate::Clear if previous_secret.is_none() => secrets = SecretUpdate::Keep,
-            _ => {}
+        // An explicit submission can confirm a previously rejected
+        // passphrase, e.g. after changing the password on the AP. Keep
+        // persistence idempotent while releasing the station's prompt.
+        let confirmed = matches!(
+            &secrets, SecretUpdate::Set(value) if previous_secret.as_ref() == Some(value)
+        );
+        if confirmed || (secrets == SecretUpdate::Clear && previous_secret.is_none()) {
+            secrets = SecretUpdate::Keep;
         }
         if profile == existing && secrets == SecretUpdate::Keep {
+            if confirmed {
+                self.emit(CatalogEvent::SecretsChanged {
+                    profile: profile.id,
+                    available: true,
+                });
+            }
             return Ok(());
         }
 
@@ -555,20 +569,11 @@ impl Catalog {
             data.profiles.insert(id, profile.clone());
         }
         self.emit(CatalogEvent::ProfileChanged(profile));
-        match secrets {
-            SecretUpdate::Set(_) => {
-                self.emit(CatalogEvent::SecretsChanged {
-                    profile: id,
-                    available: true,
-                });
-            }
-            SecretUpdate::Clear => {
-                self.emit(CatalogEvent::SecretsChanged {
-                    profile: id,
-                    available: false,
-                });
-            }
-            SecretUpdate::Keep => {}
+        if confirmed || secrets != SecretUpdate::Keep {
+            self.emit(CatalogEvent::SecretsChanged {
+                profile: id,
+                available: secrets != SecretUpdate::Clear,
+            });
         }
         Ok(())
     }
@@ -834,6 +839,29 @@ mod tests {
         assert!(matches!(
             events.try_recv(),
             Ok(CatalogEvent::ProfileChanged(_))
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn confirming_a_passphrase_notifies_waiters_without_rewriting_the_profile() {
+        let catalog = open_catalog().await;
+        let profile = WifiProfile::new(Ssid::new("home").unwrap(), ProfileSecurity::WpaPersonal);
+        let value = ProfileSecrets::from_passphrase(Secret::new("same-password"));
+        let id = catalog
+            .add_profile(profile.clone(), Some(value.clone()))
+            .await
+            .unwrap();
+        let before = catalog.profile_revision();
+        let mut events = catalog.subscribe();
+        catalog
+            .update_profile(profile, SecretUpdate::Set(value))
+            .await
+            .unwrap();
+        assert_eq!(catalog.profile_revision(), before);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(CatalogEvent::SecretsChanged { profile, available: true }) if profile == id
         ));
         assert!(events.try_recv().is_err());
     }

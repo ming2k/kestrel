@@ -64,8 +64,8 @@ All single-device subcommands accept `-d, --device <IFACE>` (defaulting to `KEST
 | Command | Description |
 | :--- | :--- |
 | `kestrel status [DEVICE] [-w, --watch]` | Overview of wireless state, hardware rfkill, online state, default device, and all devices, or detailed status of one `DEVICE`. `--watch` redraws once per second until `Ctrl-C` and cannot be combined with `--json`. |
-| `kestrel scan [-d <IFACE>] [-a, --all] [--cached]` | Trigger an active scan and print results, or print cached results with `--cached`. `--all` prints every BSS instead of the strongest BSS per SSID (supports `--json`). |
-| `kestrel connect [TARGET] [-d <IFACE>] [OPTIONS]` | Connect to a saved network (by UUID, 8+ char prefix, name, or SSID) or, if no saved network matches, scan, infer security, save it, and connect. Waits for `connected` by default. Omit `TARGET` to resume autoconnect after `disconnect` (supports `--json`). |
+| `kestrel scan [-d <IFACE>] [-a, --all] [--cached] [-w, --watch]` | Refresh once, read the cache with `--cached`, or display cached results and follow live changes with `--watch`. Watch refreshes every 30 seconds and conflicts with `--cached` and `--json`. By default the strongest AP for each SSID and compatible security mode is shown. `--all` shows every BSS. |
+| `kestrel connect [TARGET] [-d <IFACE>] [OPTIONS]` | Connect to a saved network (by UUID, 8+ char prefix, name, or SSID) or, if no saved network matches, infer security from a successful scan less than 30 seconds old or scan on demand, save it, and connect. Waits for `connected` by default. Omit `TARGET` to resume autoconnect after `disconnect` (supports `--json`). |
 | `kestrel disconnect [-d <IFACE>] [--no-wait] [-t, --timeout <15>]` | Disconnect and disable autoconnect (`AutoconnectEnabled = false`) until `kestrel connect`. Waits until idle by default (supports `--json`). |
 | `kestrel forget <NETWORK> [-y, --yes]` | Delete a saved network and its sealed secret; disconnects if active. `-y`/`--yes` skips confirmation (supports `--json`). |
 | `kestrel on` | Enable wireless networking persistently (`WirelessEnabled = true` in `state.toml`; supports `--json`). |
@@ -83,7 +83,15 @@ All single-device subcommands accept `-d, --device <IFACE>` (defaulting to `KEST
 | `--ask-secret` | `false` | Prompt for passphrase even if one is already stored. Conflicts with `--secret-stdin`. |
 | `--secret-stdin` | `false` | Read passphrase from first line of `stdin`. |
 | `--no-wait` | `false` | Return immediately after the request is accepted instead of waiting for `connected`. |
-| `-t, --timeout <SECONDS>` | `30` | Seconds to wait for `connected` when `--no-wait` is not set. |
+| `-t, --timeout <SECONDS>` | `30` | Shared time budget for discovery and waiting for `connected`. Time entering credentials is excluded. |
+
+If a new SSID advertises incompatible security modes, check `scan --all`
+and specify `--security` explicitly. A rejected credential prompts for a
+replacement on a terminal. For scripts, supply `--secret-stdin`.
+Connection progress and retry estimates go to the terminal on stderr.
+A timeout or Ctrl-C ends the wait. A submitted request can continue.
+`connect --no-wait` and `disconnect --no-wait` report `requested` in JSON.
+Use `status <DEVICE>` to check the outcome.
 
 ---
 
@@ -173,7 +181,7 @@ All single-device subcommands accept `-d, --device <IFACE>` (defaulting to `KEST
 
 ## 3. D-Bus-Only Control-Plane Capabilities
 
-The following capabilities live in `kestrel-daemon` and `com.hihusky.Kestrel` for desktop shells, casting services, and system diagnostics rather than the human CLI (see [D-Bus API Reference](../dbus-api.md)):
+The following capabilities live in `kestrel-daemon` and `com.hihusky.Kestrel` for desktop shells, casting services, and system diagnostics rather than the human CLI (see [D-Bus API Reference](dbus-api.md)):
 
 - **Wi-Fi Direct / P2P & Miracast**: `com.hihusky.Kestrel.P2P`, `com.hihusky.Kestrel.Session`, `com.hihusky.Kestrel.P2pGroup`.
 - **Certificate Store Lifecycle**: `Manager.ImportCertificate` / `com.hihusky.Kestrel.Certificate` (auto-imported by `kestrel network add/edit` when given PEM file paths).

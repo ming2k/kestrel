@@ -48,6 +48,7 @@ API version 1. Breaking changes bump the version and bus name.
 | `WirelessHardwareEnabled` | property `b` | `false` when hardware rfkill blocks wireless |
 | `OnlineState` | property `s` | `offline`, `partial`, `online`, or `unknown` |
 | `DefaultDevice` | property `s` | administrator-configured `[wireless].default_device` interface name, or empty string when unset |
+| `ListDevices()` | `→ ao` | Currently exported radios in interface name order. Device-only clients can skip profile and session enumeration. |
 | `SetWirelessEnabled(enabled)` | `b → ()` | `toggle-wireless`. A persistence error leaves the live setting in effect. Repeat the same request to retry saving it. |
 | `AddProfile(settings, secret)` | `a{sv} a{ss} → o` | `modify-profiles`; `secret` maps `passphrase`, `private_key`, and `private_key_password`; an empty bundle means none (the agent is asked on first use) |
 | `ImportCertificate(name, pem)` | `s s → o` | `modify-profiles`; imports a public X.509 PEM certificate or CA bundle and returns its object path |
@@ -76,16 +77,37 @@ API version 1. Breaking changes bump the version and bus name.
 | `Dns` | `as` | DNS servers configured on the link |
 | `L3Phase` | `s` | `pending`, `ready`, or `failed` |
 | `OnlineState` | `s` | `offline`, `partial`, `online`, or `unknown` |
-| `Scanning` | `b` | |
+| `Scanning` | `b` | Radio scan in progress. |
+| `ScanGeneration` | `t` | Full scans completed on this device, including failures and unchanged results. Published last. |
+| `LastScanTime` | `t` | Last successful full scan in Unix seconds, 0 without a valid sample. |
+| `ScanFailure`, `ScanFailureDetail` | `s` | Stable code and diagnostic text for the latest full scan. Empty on success. |
+| `Attempt` | `u` | One-based current or just failed attempt during association, L3 setup or retry wait. Otherwise 0. |
+| `RetryAtMs` | `t` | Estimated Unix milliseconds of next retry, 0 when none is scheduled. |
 | `LastFailure`, `LastFailureDetail` | `s` | |
 | `AutoconnectEnabled` | `b` | `false` after a user disconnect or `SetAutoconnect(false)` |
 | `ProfilesNeedingSecrets` | `ao` | |
-| `Scan()` | | `connect` |
+| `Scan()` | | `connect`. Request a full refresh. |
+| `RequestScan()` | `→ t` | `connect`. Start or join a full scan and return the target `ScanGeneration`. |
 | `Connect(profile)` | `o` | `connect` |
 | `Disconnect()` | | `connect`; also holds autoconnect |
 | `SetAutoconnect(enabled)` | `b` | `connect`; enable or disable autoconnect without changing the link |
+| `GetConnectionStatus(profile)` | `o → sossb` | Live state, active profile, failure code and detail for this target, and whether the target needs new credentials. |
 | `GetScanResults()` | `→ a(ssunso)` | `(ssid, bssid, MHz, dBm, security, profile)`, strongest first; `profile` is `/` when unsaved |
-| `ScanResultsChanged` | signal | |
+| `ScanResultsChanged` | signal | Rows, measurements or saved network matches changed. |
+
+Subscribe to `ScanGeneration` changes before calling `RequestScan()`. Read the
+current value after the reply and after each change. Once the value reaches
+the returned target, check `ScanFailure` before reading `GetScanResults()`.
+The last successful list may remain available after a failure. Identical
+and empty results still complete a scan. Coalescing exposes the most recent
+outcome. Start over if the device or service owner changes.
+
+For joins, subscribe to `State`, `ActiveProfile` and `LastFailure` before
+calling `Connect`. Read `GetConnectionStatus(profile)` after admission and on
+changes. This reads the coordinator directly and can lead property updates.
+Only the target's failure is included. A `waiting` state is still in progress.
+`Attempt` and `RetryAtMs` are presentation hints. Wait for the matching
+`ActiveProfile` and `State=connected` before reading address properties.
 
 ## `…/Device/<name>`: `com.hihusky.Kestrel.P2P` (capable devices)
 
@@ -151,10 +173,13 @@ A saved persistent Wi-Fi Direct group. The group PSK is sealed in
 |---|---|---|
 | `Id` | `s` | UUID |
 | `Settings` | `a{sv}` | see below; never contains a secret |
-| `HasSecret` | `b` | |
+| `HasSecret` | `b` | Stored credential present. Unsealing and authentication can still fail. |
 | `LastConnected` | `t` | Unix seconds, 0 if never |
 | `Update(settings, secret_action, secret)` | `a{sv} s a{ss}` | `modify-profiles`; merges `settings`; `secret_action` is `keep`, `set`, or `clear`; `secret` maps `passphrase`, `private_key`, and `private_key_password`; changing `security` or `enterprise.eap` clears a kept secret |
 | `Delete()` | | `modify-profiles`; removes the profile and its secret; disconnects if active |
+
+Explicitly setting the same secret confirms it for a pending join without
+rewriting the stored secret. Use `keep` for a settings-only update.
 
 Settings keys (all optional on update; `ssid` and `security` are required
 on create):

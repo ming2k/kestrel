@@ -28,7 +28,7 @@ Status: **v0.0.10.** Station, P2P, SoftAP, and 802.1X paths are implemented,
 supervised for production deployment (`WatchdogSec=30s`, fail-fast bus fault
 recovery, bounded signal monitors), and tested end to end against the real
 systemd-networkd. Real-radio validation is the open gate: see
-[docs/hardware-validation.md](docs/hardware-validation.md).
+[docs/dev/guides/hardware-validation.md](docs/dev/guides/hardware-validation.md).
 
 ## Layout
 
@@ -41,7 +41,7 @@ systemd-networkd. Real-radio validation is the open gate: see
 | `kestrel-controller` | Live radio controller: drives `kestrel-machines` against ports and catalog, allocates shared L3 subnets, runs per-entity FIFO executors, and sweeps leftovers at start and stop. |
 | `kestrel-store` | Profile, certificate, and persistent-group directories (atomic, 0600) and the `systemd-creds` secret store. |
 | `kestrel-wlan-wpa` | `wpa_supplicant` adapter (station, P2P, SoftAP, 802.1X blobs; signal-driven), plus a fake for tests. |
-| `kestrel-l3-networkd` | systemd-networkd adapter: runtime `.network` units plus `Reload`/`ReconfigureLink`/`Describe`. |
+| `kestrel-l3-networkd` | systemd-networkd adapter: runtime `.network` units plus `Reload` and `Describe`. |
 | `kestrel-api` | `com.hihusky.Kestrel` D-Bus server (ObjectManager, polkit, agents) and typed client. |
 | `kestrel-daemon` | `kestrel-daemon`: settings and composition root. |
 | `kestrel-cli` | `kestrel`: a task-oriented consumer of the public API. |
@@ -62,16 +62,16 @@ Start at the **[Documentation Hub](docs/index.md)**, or jump directly to a secti
   - [Wi-Fi Direct (P2P) and Miracast](docs/how-to/p2p-and-miracast.md)
   - [Scripting, Agents, and Polkit](docs/how-to/scripting-and-agents.md)
   - [Troubleshooting](docs/how-to/troubleshooting.md)
-- **[Reference](docs/reference/index.md)**: [CLI & Daemon Commands](docs/reference/commands.md), [Configuration & Storage](docs/reference/configuration.md), [Failures, Errors, and Capabilities](docs/reference/failures-and-errors.md), [State Model](docs/reference/state-model.md), and [D-Bus API](docs/dbus-api.md).
+- **[Reference](docs/reference/index.md)**: [CLI & Daemon Commands](docs/reference/commands.md), [Configuration & Storage](docs/reference/configuration.md), [Failures, Errors, and Capabilities](docs/reference/failures-and-errors.md), [State Model](docs/reference/state-model.md), and [D-Bus API](docs/reference/dbus-api.md).
 - **[Explanation](docs/explanation/index.md)**: [Architecture Overview](docs/explanation/architecture-overview.md), [Ownership & Crash Safety](docs/explanation/ownership-and-crash-safety.md), and [Power & rfkill](docs/explanation/power-and-rfkill.md).
-- **[Architecture & ADRs](ARCHITECTURE.md)**: system design, [Roadmap](ROADMAP.md), and [Architecture Decision Records](docs/adr/README.md).
-- **[Contributor Docs](docs/dev/subsystems.md)**: [Subsystem Architecture](docs/dev/subsystems.md), [Build & Run](docs/dev/build-and-run.md), [Testing](docs/dev/testing.md), and [Hardware Validation](docs/hardware-validation.md).
+- **[Architecture & ADRs](ARCHITECTURE.md)**: system design and [Architecture Decision Records](docs/adr/README.md).
+- **[Contributor Docs](docs/dev/subsystems.md)**: [Subsystem Architecture](docs/dev/subsystems.md), [Build & Run](docs/dev/guides/build-and-run.md), [Testing](docs/dev/guides/testing.md), and [Hardware Validation](docs/dev/guides/hardware-validation.md).
 
 ## Build and test
 
 ```sh
 cargo build
-cargo test --workspace --all-features     # unit, property, adapter, API tests
+make test                                 # rebuild the CLI and run workspace tests
 ./crates/kestrel-e2e/run.sh               # end to end against real systemd-networkd
 ./scripts/check-system-files.sh           # data/ files against real systemd and dbus tools
 ```
@@ -112,13 +112,20 @@ on the target radio before deployment.
 
 ## Use
 
+Upgrade the daemon and CLI together and restart `kestrel.service` when
+a brief interruption is acceptable. The latest CLI uses new methods on
+the existing [D-Bus API](docs/reference/dbus-api.md).
+
 ```sh
 kestrel status
 kestrel status wlp0s20f3               # detailed view for one device (supports -w/--watch)
 kestrel scan                           # auto-selects the unique wireless device (or -d <iface>)
 
-# Connect to a saved network or join a new SSID: scans, infers security, prompts
-# for the passphrase, saves/updates the network, connects, and waits for an IP.
+kestrel scan --watch                   # show cached results, refresh, then follow changes
+kestrel scan --cached --all            # inspect every cached AP without a radio scan
+
+# Join a saved network directly. For a new SSID, infer security from
+# fresh results, prompt when needed and wait for IP configuration.
 kestrel connect home
 
 # Disconnect (disables autoconnect), resume autoconnect, forget, or toggle wireless.
@@ -146,7 +153,7 @@ multi-radio hosts pass `-d <iface>`, set `KESTREL_DEVICE`, or configure
 
 State-transition commands (`connect`, `disconnect`, `hotspot on`, `hotspot off`)
 wait for the terminal state by default; pass `--no-wait` for asynchronous scripts.
-`--json` is supported across all commands. Secrets are read from a no-echo prompt
+Use `--json` for one-shot commands. Secrets are read from a no-echo prompt
 or from stdin (`--secret-stdin`, `--private-key-password-stdin`), never from argv.
 Shell completions (`bash`, `zsh`, `fish`) are generated at build time and installed
 by `make install`. Wi-Fi Direct / P2P, certificate store management, and interactive
@@ -159,3 +166,5 @@ stamps them), coloured on a terminal. `KESTREL_LOG` sets the filter (default
 ## License
 
 LGPL-2.1-or-later. See [LICENSE](LICENSE).
+
+[Project governance](docs/governance.md)

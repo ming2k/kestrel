@@ -179,6 +179,19 @@ pub(crate) async fn update(shared: &Shared, snapshot: DeviceSnapshot) -> zbus::R
     if old.station.signal != new.station.signal {
         guard.signal_changed(emitter).await?;
     }
+    if old.station.last_scan_time != new.station.last_scan_time {
+        guard.last_scan_time_changed(emitter).await?;
+    }
+    if old.station.scan_failure != new.station.scan_failure {
+        guard.scan_failure_changed(emitter).await?;
+        guard.scan_failure_detail_changed(emitter).await?;
+    }
+    if old.station.attempt != new.station.attempt {
+        guard.attempt_changed(emitter).await?;
+    }
+    if old.station.retry_at_ms != new.station.retry_at_ms {
+        guard.retry_at_ms_changed(emitter).await?;
+    }
     if old.station.scanning != new.station.scanning {
         guard.scanning_changed(emitter).await?;
     }
@@ -203,6 +216,10 @@ pub(crate) async fn update(shared: &Shared, snapshot: DeviceSnapshot) -> zbus::R
     }
     if old.station.state != new.station.state {
         guard.state_changed(emitter).await?;
+    }
+    // Publish the completion marker after related properties and result changes.
+    if old.station.scan_generation != new.station.scan_generation {
+        guard.scan_generation_changed(emitter).await?;
     }
     Ok(())
 }
@@ -309,6 +326,46 @@ impl Device {
     #[zbus(property)]
     fn scanning(&self) -> bool {
         self.snapshot.station.scanning
+    }
+
+    #[zbus(property)]
+    fn scan_generation(&self) -> u64 {
+        self.snapshot.station.scan_generation
+    }
+
+    #[zbus(property)]
+    fn last_scan_time(&self) -> u64 {
+        self.snapshot.station.last_scan_time
+    }
+
+    #[zbus(property)]
+    fn scan_failure(&self) -> String {
+        self.snapshot
+            .station
+            .scan_failure
+            .as_ref()
+            .map(|f| f.code().to_owned())
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn scan_failure_detail(&self) -> String {
+        self.snapshot
+            .station
+            .scan_failure
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+
+    #[zbus(property)]
+    fn attempt(&self) -> u32 {
+        self.snapshot.station.attempt
+    }
+
+    #[zbus(property)]
+    fn retry_at_ms(&self) -> u64 {
+        self.snapshot.station.retry_at_ms
     }
 
     /// SSID of the active profile, or empty.
@@ -436,6 +493,16 @@ impl Device {
             .await?)
     }
 
+    async fn request_scan(&self, #[zbus(header)] header: Header<'_>) -> Result<u64, ApiError> {
+        self.shared.authorize(&header, Action::Connect).await?;
+        Ok(self
+            .shared
+            .controller
+            .station()
+            .request_scan(&self.snapshot.name)
+            .await?)
+    }
+
     async fn connect(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -475,6 +542,34 @@ impl Device {
             .station()
             .set_autoconnect(&self.snapshot.name, enabled)
             .await?)
+    }
+
+    /// A single revision of all fields needed to decide a connection outcome.
+    async fn get_connection_status(
+        &self,
+        profile: OwnedObjectPath,
+    ) -> Result<(String, OwnedObjectPath, String, String, bool), ApiError> {
+        let id = profile_from_path(profile.as_str())
+            .ok_or_else(|| ApiError::NoSuchProfile(profile.as_str().to_owned()))?;
+        let live = self
+            .shared
+            .controller
+            .station()
+            .connection_status(&self.snapshot.name, id)
+            .await?;
+        Ok((
+            live.state.to_owned(),
+            live.active.map_or_else(root, profile_path),
+            live.failure
+                .as_ref()
+                .map(|reason| reason.code().to_owned())
+                .unwrap_or_default(),
+            live.failure
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            live.needs_secrets,
+        ))
     }
 
     /// The latest scan results, strongest first.

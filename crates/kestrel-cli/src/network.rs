@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::IsTerminal;
 
-use kestrel_api::client::{Client, ProfileProxy};
+use kestrel_api::client::Client;
 use kestrel_api::{ProfileSettings, SecretBundle};
 use kestrel_model::{EapMethod, ProfileSecurity};
 use serde_json::{Value, json};
@@ -131,8 +131,13 @@ pub(crate) async fn forget(client: &Client, query: &str, yes: bool, json: bool) 
 
 async fn list(client: &Client, json: bool) -> CliResult<()> {
     let mut rows = Vec::new();
-    for profile in client.profiles().await? {
-        rows.push(profile_json(&profile).await?);
+    for profile in client.profile_snapshots().await? {
+        rows.push(profile_json(
+            &profile.id,
+            &profile.settings,
+            profile.has_secret,
+            profile.last_connected,
+        )?);
     }
     rows.sort_by(|a, b| {
         b["priority"]
@@ -191,7 +196,12 @@ async fn list(client: &Client, json: bool) -> CliResult<()> {
 async fn show(client: &Client, query: &str, json: bool) -> CliResult<()> {
     let path = resolve_profile(client, query).await?;
     let profile = client.profile(path).await?;
-    let value = profile_json(&profile).await?;
+    let value = profile_json(
+        &profile.id().await?,
+        &profile.settings().await?,
+        profile.has_secret().await?,
+        profile.last_connected().await?,
+    )?;
     print(json, &value, || print_profile(&value));
     Ok(())
 }
@@ -635,10 +645,14 @@ fn apply_edit_enterprise(args: &NetworkEditArgs, settings: &mut ProfileSettings)
     }
 }
 
-async fn profile_json(profile: &ProfileProxy<'_>) -> CliResult<Value> {
-    let settings = profile.settings().await?;
+fn profile_json(
+    id: &str,
+    settings: &ProfileSettings,
+    has_secret: bool,
+    last_connected: u64,
+) -> CliResult<Value> {
     let mut map = serde_json::Map::new();
-    map.insert("id".into(), json!(profile.id().await?));
+    map.insert("id".into(), json!(id));
     let mut keys: Vec<&String> = settings.keys().collect();
     keys.sort();
     for key in keys {
@@ -654,33 +668,36 @@ async fn profile_json(profile: &ProfileProxy<'_>) -> CliResult<Value> {
         };
         map.insert(key.clone(), value);
     }
-    map.insert("has_secret".into(), json!(profile.has_secret().await?));
-    map.insert(
-        "last_connected".into(),
-        json!(profile.last_connected().await?),
-    );
-    map.insert("autoconnect".into(), json!(profile_autoconnect(&settings)));
+    map.insert("has_secret".into(), json!(has_secret));
+    map.insert("last_connected".into(), json!(last_connected));
+    map.insert("autoconnect".into(), json!(profile_autoconnect(settings)));
     map.insert(
         "hidden".into(),
-        json!(setting_bool(&settings, "hidden").unwrap_or(false)),
+        json!(setting_bool(settings, "hidden").unwrap_or(false)),
     );
-    map.insert("ssid".into(), json!(setting_string(&settings, "ssid")));
-    map.insert("name".into(), json!(setting_string(&settings, "name")));
+    map.insert("ssid".into(), json!(setting_string(settings, "ssid")));
+    map.insert("name".into(), json!(setting_string(settings, "name")));
     map.insert(
         "security".into(),
-        json!(setting_string(&settings, "security")),
+        json!(setting_string(settings, "security")),
     );
     map.insert(
         "priority".into(),
-        json!(setting_i32(&settings, "priority").unwrap_or(0)),
+        json!(setting_i32(settings, "priority").unwrap_or(0)),
     );
     Ok(Value::Object(map))
 }
 
 fn print_profile(value: &Value) {
     println!("ID: {}", value["id"].as_str().unwrap_or(""));
-    println!("SSID: {}", value["ssid"].as_str().unwrap_or(""));
-    println!("Name: {}", value["name"].as_str().unwrap_or(""));
+    println!(
+        "SSID: {}",
+        crate::common::terminal_text(value["ssid"].as_str().unwrap_or(""))
+    );
+    println!(
+        "Name: {}",
+        crate::common::terminal_text(value["name"].as_str().unwrap_or(""))
+    );
     println!("Security: {}", value["security"].as_str().unwrap_or(""));
     println!("Priority: {}", value["priority"]);
     println!(

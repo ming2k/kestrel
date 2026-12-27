@@ -3,6 +3,7 @@
 //! Shared CLI errors, device resolution, formatting, prompting, bounded I/O,
 //! and object-lookup helpers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
@@ -11,10 +12,11 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kestrel_api::client::{Client, DeviceProxy, DeviceResolutionError, ProfileProxy};
+use kestrel_api::client::{Client, DeviceProxy, DeviceResolutionError};
 use kestrel_api::{ProfileSettings, SecretBundle};
 use kestrel_model::{CertificatePem, ProfileSecurity};
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
 use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 use zeroize::Zeroizing;
 
@@ -52,7 +54,7 @@ impl CliError {
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Runtime(message) | Self::Timeout(message) => f.write_str(message),
+            Self::Runtime(message) | Self::Timeout(message) => f.write_str(&terminal_text(message)),
             Self::Interrupted => f.write_str("interrupted"),
         }
     }
@@ -61,6 +63,10 @@ impl fmt::Display for CliError {
 impl From<zbus::Error> for CliError {
     fn from(error: zbus::Error) -> Self {
         match error {
+            zbus::Error::MethodError(name, Some(message), _) if name.as_str() == "org.freedesktop.DBus.Error.UnknownMethod"
+                && ["ListDevices", "RequestScan", "GetConnectionStatus"].iter().any(|method| message.contains(method)) => Self::Runtime(
+                "the running Kestrel service lacks this method. Upgrade the daemon and CLI together and restart kestrel.service".into()
+            ),
             zbus::Error::MethodError(name, Some(message), _) => {
                 let short = name
                     .as_str()
@@ -126,7 +132,27 @@ pub(crate) fn json_string_list(value: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::format_push_string)]
+/// Escape control characters only for human-facing output. Keep names, matching
+/// and structured data unchanged, including ordinary non-ASCII characters.
+pub(crate) fn terminal_text(value: &str) -> Cow<'_, str> {
+    fn needs_escape(ch: char) -> bool {
+        ch.is_control()
+            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }
+    if !value.chars().any(needs_escape) {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if needs_escape(ch) {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Cow::Owned(escaped)
+}
+
 pub(crate) fn print_table(headers: &[&str], rows: &[Vec<String>], empty_notice: Option<&str>) {
     if rows.is_empty() {
         if let Some(notice) = empty_notice {
@@ -134,33 +160,37 @@ pub(crate) fn print_table(headers: &[&str], rows: &[Vec<String>], empty_notice: 
         }
         return;
     }
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|header| header.chars().count())
+    let header = headers.iter().map(|s| Cow::Borrowed(*s)).collect();
+    let cells: Vec<Vec<Cow<'_, str>>> = std::iter::once(header)
+        .chain(
+            rows.iter()
+                .map(|row| row.iter().map(|s| terminal_text(s)).collect()),
+        )
         .collect();
-    for row in rows {
-        for (index, cell) in row.iter().enumerate() {
-            if let Some(width) = widths.get_mut(index) {
-                *width = (*width).max(cell.chars().count());
-            }
+    let mut widths = vec![0; headers.len()];
+    for row in &cells {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.width());
         }
     }
-    let render = |cells: &[String]| -> String {
-        let mut line = String::new();
-        for (index, cell) in cells.iter().enumerate() {
-            if index > 0 {
-                line.push_str("  ");
-            }
+    for row in &cells {
+        println!("{}", render_row(row, &widths));
+    }
+}
+
+fn render_row(cells: &[Cow<'_, str>], widths: &[usize]) -> String {
+    let mut line = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        line.push_str(cell);
+        if index + 1 < cells.len() {
             let width = widths.get(index).copied().unwrap_or(0);
-            line.push_str(&format!("{cell:<width$}"));
+            line.extend(std::iter::repeat_n(
+                ' ',
+                2 + width.saturating_sub(cell.width()),
+            ));
         }
-        line.trim_end().to_owned()
-    };
-    let header_cells: Vec<String> = headers.iter().map(|header| (*header).to_owned()).collect();
-    println!("{}", render(&header_cells));
-    for row in rows {
-        println!("{}", render(row));
     }
+    line.trim_end().to_owned()
 }
 
 pub(crate) fn format_age(at: u64) -> String {
@@ -347,7 +377,7 @@ pub(crate) async fn format_profile_label(client: &Client, path: &str) -> String 
         return if label.is_empty() {
             short
         } else {
-            format!("{label} ({short})")
+            format!("{} ({short})", terminal_text(&label))
         };
     }
     path.rsplit('/').next().unwrap_or(path).to_owned()
@@ -389,6 +419,12 @@ pub(crate) async fn device_json(client: &Client, device: &DeviceProxy<'_>) -> Cl
         "supported_security": device.supported_security().await?,
         "state": device.state().await?,
         "scanning": device.scanning().await?,
+        "scan_generation": device.scan_generation().await?,
+        "last_scan_time": device.last_scan_time().await?,
+        "scan_failure": device.scan_failure().await?,
+        "scan_failure_detail": device.scan_failure_detail().await?,
+        "attempt": device.attempt().await?,
+        "retry_at_ms": device.retry_at_ms().await?,
         "ssid": device.ssid().await?,
         "profile": profile_str,
         "profile_id": profile_id,
@@ -421,7 +457,7 @@ pub(crate) async fn print_device_summary(
             "{}: {}  SSID {}  {}",
             value["interface"].as_str().unwrap_or(""),
             value["state"].as_str().unwrap_or(""),
-            json_str_or_dash(&value, "ssid"),
+            terminal_text(json_str_or_dash(&value, "ssid")),
             addresses_text(&addresses)
         );
     });
@@ -445,7 +481,8 @@ pub(crate) struct MatchedProfile {
     pub(crate) ssid: String,
     pub(crate) name: String,
     pub(crate) security: String,
-    pub(crate) proxy: ProfileProxy<'static>,
+    pub(crate) settings: ProfileSettings,
+    pub(crate) has_secret: bool,
 }
 
 /// Finds all saved profiles matching `query` by id (or 8+ char prefix), name, or SSID.
@@ -454,25 +491,19 @@ pub(crate) async fn matching_profiles(
     query: &str,
 ) -> CliResult<Vec<MatchedProfile>> {
     let mut matches: Vec<MatchedProfile> = Vec::new();
-    for profile in client.profiles().await? {
-        let settings = profile.settings().await?;
-        let id = profile.id().await?;
-        let name = setting_string(&settings, "name");
-        let ssid = setting_string(&settings, "ssid");
-        let is_match = id_matches(&id, query) || name == query || ssid == query;
-        if is_match {
-            let path: OwnedObjectPath = profile.inner().path().to_owned().into();
-            if !matches.iter().any(|item| item.path == path) {
-                let security = setting_string(&settings, "security");
-                matches.push(MatchedProfile {
-                    path,
-                    id,
-                    ssid,
-                    name,
-                    security,
-                    proxy: profile,
-                });
-            }
+    for profile in client.profile_snapshots().await? {
+        let name = setting_string(&profile.settings, "name");
+        let ssid = setting_string(&profile.settings, "ssid");
+        if id_matches(&profile.id, query) || name == query || ssid == query {
+            matches.push(MatchedProfile {
+                path: profile.path,
+                id: profile.id,
+                ssid,
+                name,
+                security: setting_string(&profile.settings, "security"),
+                settings: profile.settings,
+                has_secret: profile.has_secret,
+            });
         }
     }
     Ok(matches)
@@ -599,5 +630,21 @@ async fn resolve_certificate(client: &Client, query: &str) -> CliResult<OwnedObj
         _ => Err(CliError::runtime(format!(
             "{query:?} matches several certificates; specify the certificate id"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_rows_escape_controls_and_align_by_display_width() {
+        let raw = "家\n\t\u{1b}[2J\u{202e}";
+        let escaped = terminal_text(raw);
+        assert_eq!(escaped, r"家\n\t\u{1b}[2J\u{202e}");
+        for name in ["家里", "Cafe", "e\u{301}", "👩‍💻"] {
+            let line = render_row(&[terminal_text(name), Cow::Borrowed("open")], &[6, 4]);
+            assert_eq!(line.strip_suffix("open").unwrap().width(), 8, "{line}");
+        }
     }
 }

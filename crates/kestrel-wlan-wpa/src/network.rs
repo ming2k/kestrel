@@ -275,12 +275,13 @@ pub(crate) fn classify(privacy: bool, wpa: &[String], rsn: &[String]) -> Securit
 #[cfg(test)]
 mod tests {
     use kestrel_model::{EapMethod, EnterpriseConfig, Phase2Auth, ProfileSecrets, Secret, Ssid};
-    use kestrel_ports::wlan::EnterpriseConnect;
+    use kestrel_ports::wlan::{AssociationId, EnterpriseConnect};
 
     use super::*;
 
     fn request(security: ProfileSecurity, secret: Option<&str>) -> ConnectRequest {
         ConnectRequest {
+            id: AssociationId(1),
             ssid: Ssid::new("home").unwrap(),
             security,
             secrets: secret
@@ -341,6 +342,7 @@ mod tests {
     #[test]
     fn enterprise_uses_blob_references_and_strict_pmf_for_wpa3() {
         let req = ConnectRequest {
+            id: AssociationId(1),
             ssid: Ssid::new("corp").unwrap(),
             security: ProfileSecurity::Wpa3Enterprise,
             secrets: ProfileSecrets::from_passphrase(Secret::new("hunter2")),
@@ -381,6 +383,7 @@ mod tests {
     #[test]
     fn missing_system_ca_fails_instead_of_bypassing_verification() {
         let req = ConnectRequest {
+            id: AssociationId(1),
             ssid: Ssid::new("corp").unwrap(),
             security: ProfileSecurity::WpaEnterprise,
             secrets: ProfileSecrets::from_passphrase(Secret::new("hunter2")),

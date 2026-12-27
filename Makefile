@@ -36,7 +36,8 @@ check:
 	./scripts/check-system-files.sh
 
 test:
-	$(CARGO) test --workspace --all-features
+	$(CARGO) build --locked -p kestrel-cli
+	$(CARGO) test --locked --workspace --all-features
 
 test-e2e:
 	./crates/kestrel-e2e/run.sh
@@ -61,7 +62,6 @@ install: build
 	install -Dm644 LICENSE $(DOCDIR)/LICENSE
 	install -Dm644 README.md $(DOCDIR)/README.md
 	install -Dm644 ARCHITECTURE.md $(DOCDIR)/ARCHITECTURE.md
-	install -Dm644 ROADMAP.md $(DOCDIR)/ROADMAP.md
 	find docs -type f -exec sh -ec 'for f do install -Dm644 "$$f" "$(DOCDIR)/$$f"; done' sh {} +
 
 uninstall:

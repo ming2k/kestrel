@@ -67,9 +67,14 @@ impl fmt::Debug for EnterpriseConnect {
     }
 }
 
+/// A controller-issued token for one association, including its roams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AssociationId(pub u64);
+
 /// One association request. Secrets are redacted in `Debug`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectRequest {
+    pub id: AssociationId,
     pub ssid: Ssid,
     pub security: ProfileSecurity,
     pub secrets: ProfileSecrets,
@@ -78,27 +83,38 @@ pub struct ConnectRequest {
     pub bssid: Option<MacAddress>,
 }
 
+/// A controller-issued token for exactly one full scan or frequency probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScanId(pub u64);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WlanEvent {
     DeviceAdded(WlanDevice),
     DeviceRemoved(InterfaceName),
     Link {
         device: InterfaceName,
+        /// Unowned link observations have no ID.
+        id: Option<AssociationId>,
         status: LinkStatus,
     },
     /// The backend determined the credentials are wrong.
     AuthFailed {
         device: InterfaceName,
+        id: AssociationId,
     },
     /// The backend gave up on an association for another reason. Backends
     /// that retry internally (`wpa_supplicant`) never send this; the
     /// caller's association timeout covers them.
     ConnectFailed {
         device: InterfaceName,
+        id: AssociationId,
         error: PortError,
     },
     ScanFinished {
         device: InterfaceName,
+        /// Unsolicited results can refresh measurements but cannot complete
+        /// a controller request.
+        id: Option<ScanId>,
         result: Result<Vec<Bss>, PortError>,
     },
     /// Hardware rfkill state changed (`false` when hard-blocked).
@@ -118,12 +134,19 @@ pub trait WlanProvider: Send + Sync + fmt::Debug {
         Ok(true)
     }
 
-    /// Starts a scan. Results arrive as [`WlanEvent::ScanFinished`].
-    async fn start_scan(&self, device: &InterfaceName) -> PortResult<()>;
+    /// Starts an active scan of all channels or one frequency (MHz).
+    /// Report the supplied ID in [`WlanEvent::ScanFinished`].
+    async fn start_scan(
+        &self,
+        device: &InterfaceName,
+        id: ScanId,
+        frequency: Option<u32>,
+    ) -> PortResult<()>;
 
     /// Starts associating. The outcome arrives as [`WlanEvent::Link`] or
     /// [`WlanEvent::AuthFailed`]. Any previous Kestrel association on the
-    /// device is replaced.
+    /// device is replaced. Echo the ID in every event for this association,
+    /// including link changes after initial success.
     async fn connect(&self, device: &InterfaceName, request: ConnectRequest) -> PortResult<()>;
 
     /// Leaves the network and removes every backend object Kestrel created

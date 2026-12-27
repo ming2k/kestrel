@@ -44,7 +44,7 @@ make install PREFIX=/usr DESTDIR=/tmp/kestrel-stage
 | `data/com.hihusky.kestrel.policy` | `/usr/share/polkit-1/actions/com.hihusky.kestrel.policy` | Polkit authorization defaults |
 | `config.example.toml` | `/etc/kestrel/kestrel.toml.example` | Administrator configuration template |
 | `target/completions/{kestrel.bash,_kestrel,kestrel.fish}` (generated at build time by `build.rs`) | `/usr/share/bash-completion/completions/kestrel`, `/usr/share/zsh/site-functions/_kestrel`, `/usr/share/fish/vendor_completions.d/kestrel.fish` | Shell completion scripts |
-| `LICENSE`, `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, `docs/` | `/usr/share/doc/kestrel/` | Installed documentation |
+| `LICENSE`, `README.md`, `ARCHITECTURE.md`, `docs/` | `/usr/share/doc/kestrel/` | Installed documentation |
 
 ---
 
@@ -102,7 +102,7 @@ Activate the new service at a planned reboot. Check custom service
 overrides for a missing `-g` argument. Keep the global control path
 private even when other tools use per-interface control sockets.
 For other hosts, see [ADR 0017](../adr/0017-supplicant-sleep-notifications.md)
-and the [post-wake checks](../hardware-validation.md#wi-fi-direct-discovery-after-suspend-adr-0014).
+and the [post-wake checks](p2p-and-miracast.md#2-discover-peers-and-advertise-wfd-subelements).
 
 ---
 

@@ -17,7 +17,9 @@ use kestrel_ports::p2p::{
     DiscoveryId, P2pConnectRequest, P2pEvent, P2pGroupRequest, PersistentGroupConnect,
     RequestedMethod,
 };
-use kestrel_ports::wlan::{ConnectRequest, EnterpriseConnect, LinkStatus, WlanEvent, WlanProvider};
+use kestrel_ports::wlan::{
+    AssociationId, ConnectRequest, EnterpriseConnect, LinkStatus, ScanId, WlanEvent, WlanProvider,
+};
 use kestrel_wlan_wpa::WpaSupplicant;
 use kestrel_wlan_wpa::testkit::FakeWpa;
 
@@ -81,6 +83,7 @@ fn wlan0() -> InterfaceName {
 
 fn request(ssid: &str, security: ProfileSecurity, secret: Option<&str>) -> ConnectRequest {
     ConnectRequest {
+        id: AssociationId(1),
         ssid: Ssid::new(ssid).unwrap(),
         security,
         secrets: secret
@@ -113,8 +116,12 @@ async fn discovers_devices_and_scans_through_signals() {
     assert!(wpa.p2p().is_some());
 
     let mut events = WlanProvider::subscribe(&wpa);
-    wpa.start_scan(&wlan0()).await.unwrap();
-    let WlanEvent::ScanFinished { result, .. } = next_matching(&mut events, "scan", |e| {
+    wpa.start_scan(&wlan0(), ScanId(1), None).await.unwrap();
+    let WlanEvent::ScanFinished {
+        id: Some(ScanId(1)),
+        result,
+        ..
+    } = next_matching(&mut events, "scan", |e| {
         matches!(e, WlanEvent::ScanFinished { .. })
     })
     .await
@@ -126,6 +133,96 @@ async fn discovers_devices_and_scans_through_signals() {
     assert_eq!(results.len(), 2);
     assert_eq!(results[0].security, Security::Open);
     assert_eq!(results[1].security, Security::Wpa2Wpa3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frequency_scan_uses_the_last_channel_and_ignores_stale_bss_entries() {
+    let (_bus, fake, wpa) = setup().await;
+    fake.add_access_point_with_age("gone", None, "open", 60)
+        .await
+        .unwrap();
+    let mut events = WlanProvider::subscribe(&wpa);
+    for (frequency, expected) in [(2412, 2), (5180, 0)] {
+        let token = ScanId(u64::from(frequency));
+        wpa.start_scan(&wlan0(), token, Some(frequency))
+            .await
+            .unwrap();
+        let WlanEvent::ScanFinished { device, id, result } =
+            next_matching(&mut events, "probe", |_| true).await
+        else {
+            panic!("a frequency probe must not complete a full scan")
+        };
+        assert_eq!(device, wlan0());
+        assert_eq!(id, Some(token));
+        assert_eq!(result.unwrap().len(), expected);
+        assert!(
+            fake.calls()
+                .contains(&format!("Scan Channels=[({frequency}, 0)]"))
+        );
+    }
+    wpa.start_scan(&wlan0(), ScanId(1), None).await.unwrap();
+    let WlanEvent::ScanFinished {
+        id: Some(ScanId(1)),
+        result,
+        ..
+    } = next_matching(&mut events, "full scan", |_| true).await
+    else {
+        panic!("expected full scan after a probe miss")
+    };
+    // The same expired entry must not reappear during fallback.
+    assert_eq!(result.unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_scan_results_keep_their_original_request_id() {
+    let (_bus, fake, wpa) = setup().await;
+    let mut events = WlanProvider::subscribe(&wpa);
+    for (old, new) in [(None, ScanId(1)), (Some(ScanId(2)), ScanId(3))] {
+        let (reading, resume) = fake.pause_next_bss_read();
+        if let Some(id) = old {
+            wpa.start_scan(&wlan0(), id, None).await.unwrap();
+        } else {
+            fake.unsolicited_scan("wlan0").await.unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), reading)
+            .await
+            .unwrap()
+            .unwrap();
+        wpa.start_scan(&wlan0(), new, None).await.unwrap();
+        resume.send(()).unwrap();
+        for expected in [old, Some(new)] {
+            let WlanEvent::ScanFinished { id, result, .. } =
+                next_matching(&mut events, "scan", |_| true).await
+            else {
+                panic!("expected scan result")
+            };
+            assert_eq!(id, expected);
+            assert_eq!(result.unwrap().len(), 2);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_scan_after_probe_timeout_waits_for_its_own_completion() {
+    let (_bus, fake, wpa) = setup().await;
+    let mut events = WlanProvider::subscribe(&wpa);
+    fake.hold_next_scan();
+    wpa.start_scan(&wlan0(), ScanId(42), Some(5180))
+        .await
+        .unwrap();
+    wpa.start_scan(&wlan0(), ScanId(1), None).await.unwrap();
+    assert!(!fake.calls().contains(&"Scan".to_owned()));
+    fake.finish_scan(false).await.unwrap();
+    let WlanEvent::ScanFinished {
+        id: Some(ScanId(1)),
+        result,
+        ..
+    } = next_matching(&mut events, "full scan", |_| true).await
+    else {
+        panic!("a superseded probe cannot satisfy the new request")
+    };
+    assert_eq!(result.unwrap().len(), 2);
+    assert_eq!(fake.calls().iter().filter(|c| *c == "Scan").count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -202,7 +299,69 @@ async fn wrong_password_is_an_auth_failure() {
     .await
     .unwrap();
     next_matching(&mut events, "auth failure", |e| {
-        matches!(e, WlanEvent::AuthFailed { .. })
+        matches!(
+            e,
+            WlanEvent::AuthFailed {
+                id: AssociationId(1),
+                ..
+            }
+        )
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_auth_failure_cannot_reject_a_replacement_password() {
+    let (_bus, fake, wpa) = setup().await;
+    let mut events = WlanProvider::subscribe(&wpa);
+    // Pause the signal worker, letting method replies progress normally.
+    let resume = wpa.pause_signals();
+    wpa.connect(
+        &wlan0(),
+        request("home", ProfileSecurity::WpaPersonal, Some("wrong password")),
+    )
+    .await
+    .unwrap();
+    // The second successful connection has the same SSID and BSSID as
+    // the first. Both attempts must emit their own connected state.
+    for id in [AssociationId(2), AssociationId(3)] {
+        let mut next = request(
+            "home",
+            ProfileSecurity::WpaPersonal,
+            Some("correct horse battery"),
+        );
+        next.id = id;
+        wpa.connect(&wlan0(), next).await.unwrap();
+    }
+    // ScanDone follows the queued mismatch on the same stream.
+    fake.unsolicited_scan("wlan0").await.unwrap();
+    resume.send(()).unwrap();
+    let mut connected = Vec::new();
+    next_matching(&mut events, "queued signals", |event| {
+        match event {
+            WlanEvent::AuthFailed { .. } => panic!("stale failure: {event:?}"),
+            WlanEvent::Link {
+                id,
+                status: LinkStatus::Connected { .. },
+                ..
+            } => connected.push(*id),
+            WlanEvent::ScanFinished { .. } => return true,
+            _ => {}
+        }
+        false
+    })
+    .await;
+    assert_eq!(connected, [Some(AssociationId(2)), Some(AssociationId(3))]);
+    fake.drop_link("wlan0").await.unwrap();
+    next_matching(&mut events, "spontaneous disconnect", |event| {
+        matches!(
+            event,
+            WlanEvent::Link {
+                id: Some(AssociationId(3)),
+                status: LinkStatus::Disconnected,
+                ..
+            }
+        )
     })
     .await;
 }
@@ -617,6 +776,7 @@ async fn enterprise_uploads_blobs_and_maps_eap_failure() {
     let mut events = WlanProvider::subscribe(&wpa);
 
     let bad_req = ConnectRequest {
+        id: AssociationId(1),
         ssid: Ssid::new("corp").unwrap(),
         security: ProfileSecurity::Wpa3Enterprise,
         secrets: ProfileSecrets {
@@ -648,7 +808,13 @@ async fn enterprise_uploads_blobs_and_maps_eap_failure() {
         .await
         .unwrap();
     next_matching(&mut events, "eap auth failed", |e| {
-        matches!(e, WlanEvent::AuthFailed { .. })
+        matches!(
+            e,
+            WlanEvent::AuthFailed {
+                id: AssociationId(1),
+                ..
+            }
+        )
     })
     .await;
     assert_eq!(
@@ -736,10 +902,14 @@ async fn signal_burst_during_large_scan_does_not_deadlock() {
     // Trigger a large scan while simultaneously flooding >64 native
     // `Interface.PropertiesChanged` signals to prove `zbus::MessageStream`
     // draining cannot deadlock the shared `zbus::Connection`.
-    wpa.start_scan(&wlan0()).await.unwrap();
+    wpa.start_scan(&wlan0(), ScanId(1), None).await.unwrap();
     fake.flood_properties_changed("wlan0", 200).await.unwrap();
 
-    let WlanEvent::ScanFinished { result, .. } = next_matching(&mut events, "large scan", |e| {
+    let WlanEvent::ScanFinished {
+        id: Some(ScanId(1)),
+        result,
+        ..
+    } = next_matching(&mut events, "large scan", |e| {
         matches!(e, WlanEvent::ScanFinished { .. })
     })
     .await
@@ -762,6 +932,7 @@ async fn signal_burst_during_large_scan_does_not_deadlock() {
         &wpa,
         &wlan0(),
         ConnectRequest {
+            id: AssociationId(1),
             ssid: Ssid::new("测试网络").unwrap(),
             security: ProfileSecurity::WpaPersonal,
             secrets: ProfileSecrets::from_passphrase(Secret::new("utf8-wpa2-secret")),

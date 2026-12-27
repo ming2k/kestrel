@@ -62,7 +62,7 @@ the daemon log excerpt for each row.
 | S5 | Hidden SSID (`--hidden`) | Connects without the SSID in the scan |
 | S6 | Static profile (`--l3 static --address … --gateway4 …`) | networkd applies exactly the given values |
 | S7 | `--l3 unmanaged` with an admin `.network` file | Kestrel associates and installs no unit |
-| S8 | Two profiles, different priorities, both in range | Higher priority wins; after 3 failures of it, the other is used |
+| S8 | Two profiles, different priorities, both in range | Higher priority wins initially. An untried visible alternative gets a turn after a transient failure |
 | S9 | Roam between two APs with the same SSID | Stays `connected` or briefly `reconnecting`; no L3 rebind |
 | S10 | AP powered off for 30 s | `reconnecting`, then `waiting`, then reconnects when the AP returns |
 | S11 | Suspend/resume | Reconnects after resume; no duplicate units or network blocks |
@@ -72,6 +72,26 @@ the daemon log excerpt for each row.
 | S15 | `kestrel connect <ssid>` (new network) | Network saved/updated, connection reaches `connected`, `kestrel status <if>` shows SSID/address, journal logs `station connected` |
 | S16 | `kestrel disconnect`, then `kestrel connect` | Disconnect holds autoconnect; bare `kestrel connect` resumes autoconnect |
 | S17 | `kestrel forget <ssid> -y` | Disconnects if active, removes the saved network and its secret, journal logs `station disconnected` |
+| S18 | Wake on same channel, then on a different channel | Probe hit joins directly. A miss leads to full discovery. Check frequency, signal and address after both. |
+| S19 | `scan --watch` during wake and while editing profiles | Cached rows appear first if available. A full refresh completes even for empty or unchanged results. Edits update saved markers. |
+| S20 | Two APs advertise the same SSID with open and personal security | Both choices remain visible. First join requires an explicit security choice. |
+| S21 | Slow first automatic association, then repeat with explicit join and 802.1X | Automatic join can move to a fresh alternative after 12 seconds. Explicit and enterprise joins retain their deadlines. |
+| S22 | Correct a rejected password during an outstanding association | Late failure of the old attempt leaves the replacement credentials usable. No retry loop or duplicate network blocks. |
+| S23 | Disconnect and reconnect a DHCP profile, then switch to static and back | Verify the right unit, address and DNS each time. Check for repeated reconfiguration and stale addresses. |
+
+### Measuring station latency
+
+Use the same adapter, firmware, AP, security, DHCP server and power policy for
+the baseline and candidate. Run at least 20 trials per condition and alternate
+their order. Separate cold start, cached display, wake with a channel hit,
+wake after an AP channel change, explicit join, and hidden SSID. Record
+timeouts, retries and failures separately from median and p95 success times.
+
+Enable `KESTREL_LOG=info,kestrel_controller=debug` for the test daemon.
+Correlate scan queue, response, stage durations and networkd events by device
+and monotonic journal time. Report first visible rows, full refresh, association,
+IP readiness and end-to-end time separately. Verify no extra background scans
+when held or cooling down. Redact network names and addresses in shared logs.
 
 ### Wi-Fi Direct (via D-Bus `com.hihusky.Kestrel.P2P`)
 
@@ -155,7 +175,7 @@ the daemon log excerpt for each row.
 
 ## Wi-Fi Direct discovery after suspend (ADR 0014)
 
-1. On a test host, check the [supplicant sleep integration](how-to/install-and-migrate.md#wi-fi-direct-across-sleep)
+1. On a test host, check the [supplicant sleep integration](../../how-to/install-and-migrate.md#wi-fi-direct-across-sleep)
    and confirm a known receiver is visible. Record station association,
    WoWLAN settings, service PIDs and the P2P Device identifier from
    `iw dev`. Use a local console. The station can disconnect during sleep.
@@ -184,7 +204,7 @@ the daemon log excerpt for each row.
 
 A successful trigger only means the kernel accepted the scan. A successful
 control reply, a working station or an empty peer list cannot prove P2P
-recovery. See [ADR 0017](adr/0017-supplicant-sleep-notifications.md).
+recovery. See [ADR 0017](../../adr/0017-supplicant-sleep-notifications.md).
 
 ## Lifecycle recovery matrix
 

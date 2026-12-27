@@ -51,16 +51,7 @@ pub(crate) enum Command {
         watch: bool,
     },
     /// Scan for visible Wi-Fi networks (or print cached results with `--cached`).
-    Scan {
-        #[command(flatten)]
-        device: DeviceOpt,
-        /// Show every BSS instead of the strongest BSS per SSID.
-        #[arg(short = 'a', long)]
-        all: bool,
-        /// Print the latest cached scan results without triggering a new scan.
-        #[arg(long)]
-        cached: bool,
-    },
+    Scan(ScanArgs),
     /// Connect to a saved network or new SSID (omit target to resume autoconnect).
     Connect(ConnectArgs),
     /// Disconnect and hold autoconnect until `kestrel connect`.
@@ -91,6 +82,21 @@ pub(crate) enum Command {
     Network(Network),
     /// Show hotspot status, or turn a SoftAP hotspot on/off.
     Hotspot(HotspotArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ScanArgs {
+    #[command(flatten)]
+    pub(crate) device: DeviceOpt,
+    /// Show every BSS instead of the strongest per SSID and security mode.
+    #[arg(short = 'a', long)]
+    pub(crate) all: bool,
+    /// Print the latest cached scan results without triggering a new scan.
+    #[arg(long)]
+    pub(crate) cached: bool,
+    /// Show cached results, refresh now and follow changes until interrupted.
+    #[arg(short = 'w', long, conflicts_with_all = ["cached", "json"])]
+    pub(crate) watch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -130,7 +136,7 @@ pub(crate) struct ConnectArgs {
     /// Return immediately after the request is accepted.
     #[arg(long)]
     pub(crate) no_wait: bool,
-    /// Seconds to wait for `connected`.
+    /// Seconds to wait for discovery and connection, excluding passphrase input.
     #[arg(short = 't', long, default_value_t = 30)]
     pub(crate) timeout: u64,
 }

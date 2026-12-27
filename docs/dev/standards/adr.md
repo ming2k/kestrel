@@ -1,18 +1,8 @@
-# Architectural Decision Records (ADR) Standards
+# Architecture decision records
 
-This document establishes the qualification criteria, lifecycle, and template for Architectural Decision Records (ADRs) under `docs/adr/`.
+## 1. Scope
 
----
-
-## 1. Intent & Qualification
-
-Author an ADR when a change meets **at least two** of these criteria:
-
-1. **High Reversal Cost**: Reversing the decision would require multi-crate refactoring or breaking migration paths.
-2. **Cross-Boundary Blast Radius**: It alters crate boundaries, D-Bus API contracts, on-disk storage layouts, or security/sandbox boundaries.
-3. **Generates Binding Red-Lines**: It establishes hard structural invariants (such as zero L3 competition or sans-IO core).
-
----
+Apply the [project decision criteria](../../governance.md#decisions). This standard defines the local record format and lifecycle.
 
 ## 2. Lifecycle & Naming
 

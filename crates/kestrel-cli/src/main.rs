@@ -16,15 +16,38 @@ mod status;
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use kestrel_api::client::Client;
 
 use crate::cli::{Cli, Command, HotspotCommand, Network};
 use crate::common::{CliError, CliResult};
 
+impl Cli {
+    fn parse_checked_from(
+        args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>,
+    ) -> Result<Self, clap::Error> {
+        let cli = Self::try_parse_from(args)?;
+        // clap checks subcommand conflicts before propagating global flags
+        // that appeared before the subcommand, e.g. `--json scan --watch`.
+        if cli.json
+            && matches!(
+                cli.command,
+                Command::Scan(cli::ScanArgs { watch: true, .. })
+                    | Command::Status { watch: true, .. }
+            )
+        {
+            return Err(Self::command().error(
+                ErrorKind::ArgumentConflict,
+                "the argument '--json' cannot be used with '--watch'",
+            ));
+        }
+        Ok(cli)
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = Cli::parse_checked_from(std::env::args_os()).unwrap_or_else(|error| error.exit());
     match run(cli).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -41,15 +64,15 @@ fn required_polkit_actions(command: &Command) -> &'static [kestrel_api::Action] 
 
     match command {
         Command::Status { .. }
-        | Command::Scan { cached: true, .. }
+        | Command::Scan(cli::ScanArgs { cached: true, .. })
         | Command::Network(Network::List | Network::Show { .. })
         | Command::Hotspot(cli::HotspotArgs { command: None, .. }) => &[],
 
         Command::On | Command::Off => &[Action::ToggleWireless],
 
-        Command::Scan { cached: false, .. } | Command::Connect(_) | Command::Disconnect { .. } => {
-            &[Action::Connect]
-        }
+        Command::Scan(cli::ScanArgs { cached: false, .. })
+        | Command::Connect(_)
+        | Command::Disconnect { .. } => &[Action::Connect],
 
         Command::Forget { .. }
         | Command::Network(Network::Add(_) | Network::Edit(_) | Network::Delete { .. }) => {
@@ -83,11 +106,7 @@ async fn run(cli: Cli) -> CliResult<()> {
         }
         Command::On => status::set_wireless(&client, true, json).await,
         Command::Off => status::set_wireless(&client, false, json).await,
-        Command::Scan {
-            device,
-            all,
-            cached,
-        } => station::scan(&client, device.device.as_deref(), all, cached, json).await,
+        Command::Scan(args) => station::scan(&client, &args, json).await,
         Command::Connect(args) => {
             station::connect(&client, &cli.bus, &mut polkit_guard, args, json).await
         }
@@ -141,6 +160,34 @@ mod tests {
                 assert_eq!(args.device.device.as_deref(), Some("wlan1"));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_watch_is_interactive_and_refreshes() {
+        let cmd = Cli::parse_checked_from(["kestrel", "scan", "-wa"]).unwrap();
+        assert!(matches!(
+            cmd.command,
+            Command::Scan(cli::ScanArgs {
+                watch: true,
+                all: true,
+                ..
+            })
+        ));
+        assert!(Cli::parse_checked_from(["kestrel", "scan", "--cached", "--watch"]).is_err());
+    }
+
+    #[test]
+    fn watch_rejects_json_on_either_side_of_the_subcommand() {
+        for command in ["scan", "status"] {
+            for args in [
+                ["kestrel", "--json", command, "-w"],
+                ["kestrel", command, "--watch", "--json"],
+            ] {
+                let error = Cli::parse_checked_from(args).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
+                assert_eq!(error.exit_code(), 2);
+            }
         }
     }
 

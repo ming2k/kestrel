@@ -24,7 +24,9 @@ Exposed in `Device.LastFailure`, `Session.Failure`, `Hotspot.Failure`, and agent
 | `not-supported` | No | The active wireless backend or driver cannot enforce the requested mode or feature. |
 | `backend` | Yes | Unclassified error returned by the L2 or L3 backend; see `…Detail` and daemon logs. |
 
-**Transient vs. non-transient behavior:** On transient station failures, Kestrel backs off exponentially and retries; after three consecutive failures the profile enters cooldown and autoconnect tries the next candidate. Non-transient failures stop immediately without retrying until user intervention or state change.
+Transient failures can leave the device in `waiting` with a retry scheduled. Automatic selection may try a fresh alternative before exhausting the first profile's budget. After three failed attempts the profile enters cooldown. Authentication failures require credentials. See the [station rules](state-model.md#key-rules).
+
+Scan failures have separate `ScanFailure` and `ScanFailureDetail` properties. A failed refresh can leave an older list available via `kestrel scan --cached`. A CLI timeout ends the wait for a submitted request. Check `kestrel status <DEVICE>` for its current state.
 
 ---
 

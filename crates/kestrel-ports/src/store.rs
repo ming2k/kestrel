@@ -53,6 +53,15 @@ pub trait P2pGroupStore: Send + Sync + fmt::Debug {
 pub trait SecretStore: Send + Sync + fmt::Debug {
     fn name(&self) -> &'static str;
 
+    /// Whether a credential is stored. Presence does not establish validity.
+    /// Sealed stores should inspect metadata without unsealing the payload.
+    async fn contains(&self, key: SecretKey) -> PortResult<bool> {
+        Ok(self
+            .get(key)
+            .await?
+            .is_some_and(|bundle| !bundle.is_empty()))
+    }
+
     async fn get(&self, key: SecretKey) -> PortResult<Option<ProfileSecrets>>;
 
     async fn set(&self, key: SecretKey, secrets: &ProfileSecrets) -> PortResult<()>;

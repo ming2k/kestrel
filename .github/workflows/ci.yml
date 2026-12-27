@@ -71,7 +71,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace tests
-        run: cargo test --workspace --all-features -- --skip e2e
+        run: make test
       - name: Validate system packaging files
         run: ./scripts/check-system-files.sh
       - name: Run end-to-end suite against systemd-networkd

@@ -32,6 +32,7 @@ pub trait Manager {
     fn online_state(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn default_device(&self) -> zbus::Result<String>;
+    fn list_devices(&self) -> zbus::Result<Vec<OwnedObjectPath>>;
     fn set_wireless_enabled(&self, enabled: bool) -> zbus::Result<()>;
     fn add_profile(
         &self,
@@ -67,6 +68,18 @@ pub trait Device {
     #[zbus(property)]
     fn scanning(&self) -> zbus::Result<bool>;
     #[zbus(property)]
+    fn scan_generation(&self) -> zbus::Result<u64>;
+    #[zbus(property)]
+    fn last_scan_time(&self) -> zbus::Result<u64>;
+    #[zbus(property)]
+    fn scan_failure(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn scan_failure_detail(&self) -> zbus::Result<String>;
+    #[zbus(property)]
+    fn attempt(&self) -> zbus::Result<u32>;
+    #[zbus(property)]
+    fn retry_at_ms(&self) -> zbus::Result<u64>;
+    #[zbus(property)]
     fn ssid(&self) -> zbus::Result<String>;
     #[zbus(property)]
     fn addresses(&self) -> zbus::Result<Vec<String>>;
@@ -91,6 +104,11 @@ pub trait Device {
     #[zbus(property)]
     fn supported_security(&self) -> zbus::Result<Vec<String>>;
     fn scan(&self) -> zbus::Result<()>;
+    fn request_scan(&self) -> zbus::Result<u64>;
+    fn get_connection_status(
+        &self,
+        profile: &zbus::ObjectPath<'_>,
+    ) -> zbus::Result<(String, OwnedObjectPath, String, String, bool)>;
     fn connect(&self, profile: &zbus::ObjectPath<'_>) -> zbus::Result<()>;
     fn disconnect(&self) -> zbus::Result<()>;
     fn set_autoconnect(&self, enabled: bool) -> zbus::Result<()>;
@@ -431,6 +449,37 @@ impl ManagedDevice {
     }
 }
 
+/// One saved network in an `ObjectManager` snapshot. Contains no credentials.
+#[derive(Debug)]
+pub struct ProfileSnapshot {
+    pub path: OwnedObjectPath,
+    pub id: String,
+    pub settings: ProfileSettings,
+    pub has_secret: bool,
+    pub last_connected: u64,
+}
+
+impl ProfileSnapshot {
+    fn decode(
+        path: OwnedObjectPath,
+        mut properties: HashMap<String, OwnedVariant>,
+    ) -> zbus::Result<Self> {
+        // A malformed entry must never turn a saved network into a new SSID.
+        let mut take = |key: &str| {
+            properties
+                .remove(key)
+                .ok_or_else(|| zbus::Error::Failure(format!("profile {path} is missing {key}")))
+        };
+        Ok(Self {
+            id: take("Id")?.try_into()?,
+            settings: take("Settings")?.try_into()?,
+            has_secret: take("HasSecret")?.try_into()?,
+            last_connected: take("LastConnected")?.try_into()?,
+            path,
+        })
+    }
+}
+
 /// A connection to the Kestrel service.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -500,14 +549,22 @@ impl Client {
 
     pub async fn devices(&self) -> zbus::Result<Vec<DeviceProxy<'static>>> {
         let mut proxies = Vec::new();
-        for path in self.paths_with("com.hihusky.Kestrel.Device").await? {
-            proxies.push(
-                DeviceProxy::builder(&self.connection)
-                    .path(path)
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
-                    .await?,
-            );
+        for path in self.manager_uncached().await?.list_devices().await? {
+            let proxy = DeviceProxy::builder(&self.connection)
+                .path(path)
+                .cache_properties(zbus::proxy::CacheProperties::Yes)
+                .build()
+                .await;
+            // Hotplug can remove one radio between ListDevices and
+            // GetAll. Keep the other devices and propagate real bus errors.
+            match proxy {
+                Err(zbus::Error::FDO(error))
+                    if matches!(
+                        *error,
+                        zbus::fdo::Error::UnknownObject(_) | zbus::fdo::Error::UnknownInterface(_)
+                    ) => {}
+                result => proxies.push(result?),
+            }
         }
         Ok(proxies)
     }
@@ -539,31 +596,33 @@ impl Client {
             return Ok((name.to_owned(), proxy));
         }
 
-        let objects = self.objects().await?;
-        let mut candidates: Vec<String> = extract_managed_devices(&objects)
-            .into_iter()
-            .filter(|dev| dev.has_capability(required_capability))
-            .map(|dev| dev.interface)
-            .collect();
+        let mut candidates = Vec::new();
+        for device in self.devices().await? {
+            if let Some(required) = required_capability
+                && !device
+                    .capabilities()
+                    .await?
+                    .iter()
+                    .any(|name| name == required)
+            {
+                continue;
+            }
+            candidates.push((device.interface().await?, device));
+        }
 
         match candidates.len() {
-            1 => {
-                let iface = candidates.remove(0);
-                let proxy = self.device(&iface).await?;
-                Ok((iface, proxy))
-            }
+            1 => Ok(candidates.remove(0)),
             0 => Err(DeviceResolutionError::NoDevices {
                 capability: required_capability.map(str::to_owned),
             }),
             _ => {
                 let configured = self.manager_uncached().await?.default_device().await?;
-                if !configured.is_empty() && candidates.iter().any(|name| name == &configured) {
-                    let proxy = self.device(&configured).await?;
-                    return Ok((configured, proxy));
+                if let Some(index) = candidates.iter().position(|(name, _)| name == &configured) {
+                    return Ok(candidates.remove(index));
                 }
                 Err(DeviceResolutionError::Ambiguous {
                     capability: required_capability.map(str::to_owned),
-                    candidates,
+                    candidates: candidates.into_iter().map(|(name, _)| name).collect(),
                 })
             }
         }
@@ -672,6 +731,19 @@ impl Client {
             .path(path)
             .build()
             .await
+    }
+
+    /// Read the catalogue in a single round trip. Create a proxy only for a
+    /// selected profile when an operation requires live state or mutation.
+    pub async fn profile_snapshots(&self) -> zbus::Result<Vec<ProfileSnapshot>> {
+        let mut profiles = Vec::new();
+        for (path, mut interfaces) in self.objects().await? {
+            if let Some(props) = interfaces.remove("com.hihusky.Kestrel.Profile") {
+                profiles.push(ProfileSnapshot::decode(path, props)?);
+            }
+        }
+        profiles.sort_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
+        Ok(profiles)
     }
 
     pub async fn profiles(&self) -> zbus::Result<Vec<ProfileProxy<'static>>> {
